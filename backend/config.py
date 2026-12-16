@@ -1,57 +1,57 @@
+"""Settings, read once from the environment (and backend/.env in development)."""
+from __future__ import annotations
+
 import os
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+
 from dotenv import load_dotenv
-import logging
 
-# Setup logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+BACKEND_DIR = Path(__file__).resolve().parent
+load_dotenv(BACKEND_DIR / ".env")
 
-# Load environment variables from .env file
-env_path = Path(__file__).parent / '.env'
-if env_path.exists():
-    load_dotenv(dotenv_path=env_path)
-    logger.info(f"Loaded environment variables from {env_path}")
-else:
-    logger.warning(f"No .env file found at {env_path}, relying on system environment variables")
 
-# Function to get an environment variable with a default value
-def get_env_variable(var_name, default=None):
-    """
-    Get an environment variable or return a default value
-    """
-    value = os.environ.get(var_name, default)
-    if value is None:
-        logger.warning(f"Environment variable {var_name} not set")
-    return value
+def _int(name: str, default: int) -> int:
+    return int(os.environ.get(name, default))
 
-# Check if Groq API key is available
-GROQ_API_KEY = get_env_variable("GROQ_API_KEY")
-if GROQ_API_KEY == "your_api_key_here" or not GROQ_API_KEY:
-    logger.warning(
-        "Groq API key not properly configured. "
-        "LLM features will use fallback mode. "
-        "See docs/groq_setup.md for setup instructions."
-    )
 
-# Get Groq model configuration
-GROQ_MODEL = get_env_variable("GROQ_MODEL", "llama-3.3-70b-versatile")
-logger.info(f"Using Groq model: {GROQ_MODEL}")
+def _bool(name: str, default: bool) -> bool:
+    return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
 
-# Validate Groq model
-VALID_GROQ_MODELS = [
-    "llama-3.3-70b-versatile",  # Added your model
-    "llama3-70b-8192",
-    "llama3-8b-8192",
-    "mixtral-8x7b-32768",
-    "gemma-7b-it"
-]
-if GROQ_MODEL not in VALID_GROQ_MODELS:
-    logger.warning(
-        f"Specified Groq model '{GROQ_MODEL}' not in known model list: {VALID_GROQ_MODELS}. "
-        "This might be a new model or a typo."
-    )
 
-# Application settings
-DEBUG = get_env_variable("DEBUG", "False").lower() in ("true", "1", "t")
-LOG_LEVEL = get_env_variable("LOG_LEVEL", "INFO")
+@dataclass(frozen=True)
+class Settings:
+    gcs_bucket: str  # empty -> store datasets under data_dir (development)
+    data_dir: Path
+    cache_dir: Path
+    cache_max_mb: int  # Cloud Run's /tmp is in memory: keep this well under the instance memory
+    ai_enabled: bool
+    gemini_models: list[str]  # preferred first; later ones are fallbacks
+    gcp_project: str
+    vertex_location: str
+    max_upload_mb: int
+    max_sheets: int
+    max_rows: int
+    chat_per_ip_limit: int
+    chat_global_limit: int
+    log_level: str
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            gcs_bucket=os.environ.get("GCS_BUCKET", ""),
+            data_dir=Path(os.environ.get("DATA_DIR", BACKEND_DIR / "local_data")),
+            cache_dir=Path(os.environ.get("CACHE_DIR", Path(tempfile.gettempdir()) / "savant-cache")),
+            cache_max_mb=_int("CACHE_MAX_MB", 512),
+            ai_enabled=_bool("AI_ENABLED", True),
+            gemini_models=[m.strip() for m in os.environ.get("GEMINI_MODELS", "gemini-4-argon,gemini-3.8-flash").split(",") if m.strip()],
+            gcp_project=os.environ.get("GOOGLE_CLOUD_PROJECT", "dynamicai-496506"),
+            vertex_location=os.environ.get("VERTEX_LOCATION", "global"),  # newer Gemini models are served from "global" only
+            max_upload_mb=_int("MAX_UPLOAD_MB", 30),
+            max_sheets=_int("MAX_SHEETS", 30),
+            max_rows=_int("MAX_ROWS", 500_000),
+            chat_per_ip_limit=_int("CHAT_PER_IP_LIMIT", 30),
+            chat_global_limit=_int("CHAT_GLOBAL_LIMIT", 400),
+            log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        )
