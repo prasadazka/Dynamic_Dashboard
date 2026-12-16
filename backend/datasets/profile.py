@@ -22,7 +22,8 @@ _CURRENCY_TOKENS = {
 _COUNT_TOKENS = {"units", "qty", "quantity", "count"}
 _PERCENT_TOKENS = {"pct", "percent", "percentage"}
 _MAYBE_PERCENT_TOKENS = {"rate", "ratio", "yield", "share", "margin"}  # percent only when values sit in 0..100
-_NOT_PERCENT_RATE_TOKENS = {"hourly", "daily", "weekly", "hour", "day", "exchange", "fx", "pay", "wage"}
+_PAY_RATE_TOKENS = {"hourly", "daily", "weekly", "hour", "day", "pay", "wage", "billing"}  # with 'rate': money per unit
+_NOT_PERCENT_RATE_TOKENS = _PAY_RATE_TOKENS | {"exchange", "fx"}
 _CODE = re.compile(r"[A-Za-z0-9_\-./#]*\d[A-Za-z0-9_\-./#]*")  # 'TXN001', 'Truck-101'
 _RATING_TOKENS = {"rating", "score", "gpa", "performance", "satisfaction", "stars", "nps"}
 
@@ -55,6 +56,11 @@ def _scalar(v):
     return v
 
 
+def _calendar_years(present: pd.Series) -> bool:
+    values = present.astype("float64")
+    return not values.empty and bool((values % 1 == 0).all() and values.between(1900, 2100).all())
+
+
 def _role(dtype: str, toks: list[str], present: pd.Series, distinct: int) -> str:
     last = toks[-1] if toks else ""
     n = len(present)
@@ -68,6 +74,8 @@ def _role(dtype: str, toks: list[str], present: pd.Series, distinct: int) -> str
         return "dimension" if distinct <= 50 and uniqueness < 0.5 else "id"
     if dtype in ("integer", "number"):
         if dtype == "integer" and ((last == "year" and "per" not in toks) or (distinct <= 12 and set(toks) & _DIM_INT_TOKENS)):
+            return "dimension"
+        if "year" in toks and "per" not in toks and _calendar_years(present):  # 'year_built', 'year_of_birth'
             return "dimension"
         return "measure"
     text = present.astype(str)
@@ -93,6 +101,8 @@ def _hint(role: str, toks: list[str], value_hint: Optional[str], lo, hi) -> Opti
     if t & _RATING_TOKENS:
         return "rating"
     if t & _CURRENCY_TOKENS and not (t & _COUNT_TOKENS or {"unit", "sales"} <= t):
+        return "currency"
+    if "rate" in t and t & _PAY_RATE_TOKENS:
         return "currency"
     if (t & _MAYBE_PERCENT_TOKENS and not t & _NOT_PERCENT_RATE_TOKENS
             and lo is not None and 0 <= lo and hi <= 100):

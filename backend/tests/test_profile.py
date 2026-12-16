@@ -160,6 +160,12 @@ def test_duplicate_target_key_is_not_a_link():
     ("salary_per_year", list(range(40000, 40200)), "measure", "currency"),
     ("year_to_date_revenue", list(range(1000, 1200)), "measure", "currency"),
     ("fiscal_year", [2020 + i % 5 for i in range(200)], "dimension", None),
+    ("year_built", [1900 + i % 120 for i in range(200)], "dimension", None),
+    ("year_founded", [1950 + i % 70 for i in range(200)], "dimension", None),
+    ("year_of_birth", [1950 + i % 50 for i in range(200)], "dimension", None),
+    ("year_of_birth", [1950.0 + i % 50 for i in range(200)], "dimension", None),  # whole-number floats
+    ("year_built", [1890 + i % 120 for i in range(200)], "measure", None),  # values outside 1900..2100
+    ("revenue_per_year", [1900 + i for i in range(200)], "measure", "currency"),
     ("zip", list(range(10000, 10200)), "id", None),
     ("zipcode", list(range(10000, 10200)), "id", None),
     ("pincode", list(range(560000, 560200)), "id", None),
@@ -182,9 +188,14 @@ def test_duplicate_target_key_is_not_a_link():
     ("discount_percent", [i * 0.1 for i in range(200)], "measure", "percent"),
     ("conversion_rate", [i * 0.1 for i in range(200)], "measure", "percent"),
     ("growth_rate", [-5.0 + i * 0.1 for i in range(200)], "measure", None),
-    ("hourly_rate", [15.0 + i * 0.25 for i in range(200)], "measure", None),
-    ("daily_rate", [50.0 + i * 0.25 for i in range(200)], "measure", None),
+    ("hourly_rate", [15.0 + i * 0.25 for i in range(200)], "measure", "currency"),
+    ("daily_rate", [50.0 + i * 0.25 for i in range(200)], "measure", "currency"),
+    ("pay_rate", [15.0 + i * 0.25 for i in range(200)], "measure", "currency"),
+    ("wage_rate", [15.0 + i * 0.25 for i in range(200)], "measure", "currency"),
+    ("day_rate", [50.0 + i * 0.25 for i in range(200)], "measure", "currency"),
+    ("billing_rate", [50.0 + i * 0.25 for i in range(200)], "measure", "currency"),
     ("exchange_rate", [70.0 + i * 0.1 for i in range(200)], "measure", None),
+    ("fx_rate", [70.0 + i * 0.1 for i in range(200)], "measure", None),
 ])
 def test_column_roles_and_hints(name, values, role, hint):
     s = pd.Series(values, dtype="Int64" if isinstance(values[0], int) else None)
