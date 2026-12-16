@@ -10,13 +10,19 @@ from .ingest import RawTable
 from .links import detect_links
 from .models import ColumnProfile, DatasetProfile, TableProfile
 
-_ID_TOKENS = {"id", "code", "key", "no", "number", "num", "uuid", "sku"}
-_DIM_INT_TOKENS = {"year", "month", "quarter", "week", "level", "tier", "grade", "type", "class", "category", "group", "zone", "region"}
+_ID_TOKENS = {
+    "id", "code", "key", "no", "number", "num", "uuid", "sku",
+    "zip", "zipcode", "postcode", "pincode", "postal", "phone", "mobile", "fax",
+}
+_DIM_INT_TOKENS = {"month", "quarter", "week", "level", "tier", "grade", "type", "class", "category", "group", "zone", "region", "center"}
 _CURRENCY_TOKENS = {
     "price", "cost", "amount", "revenue", "sales", "salary", "fare", "spend", "income", "balance",
     "tuition", "scholarship", "fee", "fees", "profit", "debit", "credit", "discount", "payment", "budget",
 }
-_PERCENT_TOKENS = {"rate", "pct", "percent", "percentage", "ratio", "yield", "share", "margin"}
+_COUNT_TOKENS = {"units", "qty", "quantity", "count"}
+_PERCENT_TOKENS = {"pct", "percent", "percentage"}
+_MAYBE_PERCENT_TOKENS = {"rate", "ratio", "yield", "share", "margin"}  # percent only when values sit in 0..100
+_NOT_PERCENT_RATE_TOKENS = {"hourly", "daily", "weekly", "hour", "day", "exchange", "fx", "pay", "wage"}
 _CODE = re.compile(r"[A-Za-z0-9_\-./#]*\d[A-Za-z0-9_\-./#]*")  # 'TXN001', 'Truck-101'
 _RATING_TOKENS = {"rating", "score", "gpa", "performance", "satisfaction", "stars", "nps"}
 
@@ -51,25 +57,25 @@ def _scalar(v):
 
 def _role(dtype: str, toks: list[str], present: pd.Series, distinct: int) -> str:
     last = toks[-1] if toks else ""
-    idish = last in _ID_TOKENS
+    n = len(present)
+    uniqueness = distinct / n if n else 0
     if dtype == "date":
         return "date"
     if dtype == "boolean":
         return "dimension"
+    if last in _ID_TOKENS:
+        # A code with few repeating values ('country_code', 'store_no') is a category to chart and filter by.
+        return "dimension" if distinct <= 50 and uniqueness < 0.5 else "id"
     if dtype in ("integer", "number"):
-        if idish:
-            return "id"
-        if dtype == "integer" and ("year" in toks or (distinct <= 12 and set(toks) & _DIM_INT_TOKENS)):
+        if dtype == "integer" and ((last == "year" and "per" not in toks) or (distinct <= 12 and set(toks) & _DIM_INT_TOKENS)):
             return "dimension"
         return "measure"
-    n = len(present)
-    avg_len = present.astype(str).str.len().mean() if n else 0
-    uniqueness = distinct / n if n else 0
-    if idish:
-        return "id"
+    text = present.astype(str)
+    avg_len = text.str.len().mean() if n else 0
     if avg_len > 60:
         return "text"
-    if uniqueness >= 0.9 and avg_len > 20:
+    # Unique values that are long, or read like sentences, are free text (notes, comments), not labels.
+    if uniqueness >= 0.9 and (avg_len > 40 or (avg_len > 20 and text.str.split().str.len().mean() >= 5)):
         return "text"
     if uniqueness >= 0.98 and n >= 20 and present.astype(str).str.fullmatch(_CODE).mean() >= 0.9:
         return "id"
@@ -82,12 +88,15 @@ def _hint(role: str, toks: list[str], value_hint: Optional[str], lo, hi) -> Opti
     if value_hint:
         return value_hint
     t = set(toks)
-    if t & _CURRENCY_TOKENS:
-        return "currency"
-    if t & _PERCENT_TOKENS and lo is not None and 0 <= lo and hi <= 100:
+    if t & _PERCENT_TOKENS:
         return "percent"
     if t & _RATING_TOKENS:
         return "rating"
+    if t & _CURRENCY_TOKENS and not (t & _COUNT_TOKENS or {"unit", "sales"} <= t):
+        return "currency"
+    if (t & _MAYBE_PERCENT_TOKENS and not t & _NOT_PERCENT_RATE_TOKENS
+            and lo is not None and 0 <= lo and hi <= 100):
+        return "percent"
     return None
 
 
@@ -135,4 +144,10 @@ def profile_table(table: RawTable) -> TableProfile:
 def profile_dataset(tables: list[RawTable]) -> DatasetProfile:
     profiles = {t.name: profile_table(t) for t in tables}
     links = detect_links(tables, profiles)
+    # A code column on either side of a link is a join key, not a category: its attributes come from the linked table.
+    for link in links:
+        for table, column in ((link.from_table, link.from_column), (link.to_table, link.to_column)):
+            col = profiles[table].column(column)
+            if col.role == "dimension" and col.dtype != "boolean" and tokens(col.label)[-1:] and tokens(col.label)[-1] in _ID_TOKENS:
+                col.role = "id"
     return DatasetProfile(tables=list(profiles.values()), links=links)

@@ -9,7 +9,6 @@ from .models import Link, TableProfile
 if TYPE_CHECKING:
     from .ingest import RawTable
 
-KEY_UNIQUENESS = 0.98
 MIN_COVERAGE = 0.90
 MIN_NUMERIC_KEY_DISTINCT = 20
 _KEY_SUFFIXES = ("id", "key", "code", "no", "number")
@@ -39,32 +38,48 @@ def _family(dtype: str) -> str:
 
 def detect_links(tables: list["RawTable"], profiles: dict[str, TableProfile]) -> list[Link]:
     frames = {t.name: t.frame for t in tables}
-    found: list[Link] = []
+    best: dict[tuple[str, str, str], tuple[tuple, Link]] = {}
     for y in tables:
-        py = profiles[y.name]
-        for b in py.columns:
-            if b.dtype in ("date", "boolean"):
+        for b in profiles[y.name].columns:
+            # Targets are exact keys: never dates, flags or floats, and measures only when the name says key.
+            if b.dtype in ("date", "boolean", "number"):
+                continue
+            key = norm_key(b.name)
+            keyish = key.endswith("#")
+            if b.role == "measure" and not keyish:
                 continue
             values = frames[y.name][b.name].dropna()
-            if values.empty or values.nunique() / len(values) < KEY_UNIQUENESS:
+            if values.empty or not values.is_unique:  # a duplicated key would fan out joins
                 continue
-            if b.dtype in ("integer", "number") and b.distinct < MIN_NUMERIC_KEY_DISTINCT:
+            # A bare 'id' is matched through the table name ('customers.id' <- 'customer_id').
+            target = singular(y.name) + "#" if key == "#" else key
+            if target == "#":
                 continue
-            targets = {norm_key(b.name), singular(y.name) + "#"} - {"#"}
+            small = b.dtype == "integer" and b.distinct < MIN_NUMERIC_KEY_DISTINCT
             key_values = set(values.tolist())
             for x in tables:
                 if x.name == y.name:
                     continue
                 for a in profiles[x.name].columns:
-                    if _family(a.dtype) != _family(b.dtype) or norm_key(a.name) not in targets:
+                    if _family(a.dtype) != _family(b.dtype) or norm_key(a.name) != target:
+                        continue
+                    exact = keyish and key == target  # same key name on both sides
+                    if small and not exact:
                         continue
                     refs = frames[x.name][a.name].dropna()
                     if refs.empty:
                         continue
                     coverage = float(refs.isin(key_values).mean())
-                    if coverage >= MIN_COVERAGE:
-                        found.append(Link(from_table=x.name, from_column=a.name, to_table=y.name, to_column=b.name, coverage=round(coverage, 3)))
-    return _drop_reverse_duplicates(found, profiles)
+                    if coverage < MIN_COVERAGE:
+                        continue
+                    link = Link(from_table=x.name, from_column=a.name, to_table=y.name, to_column=b.name, coverage=round(coverage, 3))
+                    rank = (exact, coverage)
+                    slot = (x.name, a.name, y.name)
+                    if slot not in best or rank > best[slot][0]:
+                        best[slot] = (rank, link)
+    # One link per (from column, to table); best first so query joins pick it.
+    ranked = sorted(best.values(), key=lambda rl: (rl[1].from_table, rl[1].to_table, (not rl[0][0]), -rl[0][1], rl[1].from_column, rl[1].to_column))
+    return _drop_reverse_duplicates([link for _, link in ranked], profiles)
 
 
 def _drop_reverse_duplicates(links: list[Link], profiles: dict[str, TableProfile]) -> list[Link]:
