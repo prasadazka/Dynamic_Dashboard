@@ -16,6 +16,7 @@ class RateLimiter:
         self._keys: dict[str, deque[float]] = {}
         self._all: deque[float] = deque()
         self._lock = threading.Lock()
+        self._next_sweep = float("-inf")
 
     def _trim(self, q: deque[float], now: float) -> None:
         while q and q[0] <= now - self.window_s:
@@ -26,13 +27,16 @@ class RateLimiter:
         now = self.clock()
         with self._lock:
             self._trim(self._all, now)
+            if now >= self._next_sweep:  # forget idle visitors, at most once per window
+                self._next_sweep = now + self.window_s
+                for k, q in list(self._keys.items()):
+                    self._trim(q, now)
+                    if not q:
+                        del self._keys[k]
             mine = self._keys.setdefault(key, deque())
             self._trim(mine, now)
             if len(mine) >= self.per_key or len(self._all) >= self.global_limit:
                 return False
             mine.append(now)
             self._all.append(now)
-            if len(self._keys) > 10_000:  # forget idle visitors
-                for k in [k for k, q in self._keys.items() if not q]:
-                    del self._keys[k]
             return True
