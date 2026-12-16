@@ -1,13 +1,21 @@
-"""HTTP API for datasets. Endpoints are sync (def) so FastAPI runs them in its thread pool."""
+"""HTTP API for datasets.
+
+Endpoints are sync (def) so FastAPI runs them in its thread pool, except upload: it checks
+the size and takes an upload slot before the multipart body is read, then processes in the pool.
+"""
 from __future__ import annotations
 
 import json
 import logging
-from typing import Optional
+from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from pydantic import BaseModel, Field, ValidationError
+import duckdb
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, ValidationError, model_validator
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 
+from backend.datasets.db import QueryTimeout
 from backend.datasets.ingest import IngestError
 from backend.datasets.llm import LLMBusy, LLMError
 from backend.datasets.query import Filter, Query, QueryError
@@ -17,22 +25,45 @@ from backend.datasets.store import DatasetNotFound
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
 
+MAX_FILTERS = 20
+MAX_FILTER_VALUES = 100
+MAX_FILTERS_PARAM_CHARS = 8000
+MULTIPART_SLACK_BYTES = 1024 * 1024  # boundaries and part headers on top of the file bytes
+
+
+def _check_filter(f: Filter) -> Filter:
+    if len(f.value) > MAX_FILTER_VALUES:
+        raise ValueError(f"A filter can have at most {MAX_FILTER_VALUES} values.")
+    if any(isinstance(v, (dict, list)) for v in f.value):
+        raise ValueError("Filter values must be text, numbers, dates or true/false.")
+    return f
+
+
+ApiFilter = Annotated[Filter, AfterValidator(_check_filter)]
+Filters = Annotated[list[ApiFilter], Field(max_length=MAX_FILTERS)]
+_filters_adapter: TypeAdapter[list[Filter]] = TypeAdapter(Filters)
+
 
 class QueryRequest(BaseModel):
     query: Query
-    filters: list[Filter] = []
+    filters: Filters = []
+
+    @model_validator(mode="after")
+    def _bounded_query_filters(self) -> "QueryRequest":
+        self.query.filters = _filters_adapter.validate_python(self.query.filters)
+        return self
 
 
 class HistoryTurn(BaseModel):
     question: str = Field(max_length=2000)
     answer: str = Field(default="", max_length=8000)
-    sql: list[str] = []
+    sql: list[Annotated[str, Field(max_length=4000)]] = Field(default=[], max_length=5)
 
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
     history: list[HistoryTurn] = Field(default=[], max_length=20)
-    filters: list[Filter] = []
+    filters: Filters = []
 
 
 def _service(request: Request) -> DatasetService:
@@ -40,24 +71,78 @@ def _service(request: Request) -> DatasetService:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    return forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    """The visitor's IP for rate limiting.
+
+    Each trusted proxy appends the address it received the request from to X-Forwarded-For,
+    so only the last `trusted_proxy_hops` entries are real; anything before them is up to the client.
+    """
+    hops = request.app.state.settings.trusted_proxy_hops
+    parts = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",")]
+    if hops > 0 and len(parts) >= hops and parts[-hops]:
+        return parts[-hops]
+    return request.client.host if request.client else "unknown"
 
 
 def _not_found() -> HTTPException:
     return HTTPException(404, "Dataset not found. It may have expired (datasets are kept for 30 days).")
 
 
+class _TooLarge(Exception):
+    pass
+
+
 @router.post("")
-def upload(request: Request, files: list[UploadFile] = File(...)):
-    limit = request.app.state.settings.max_upload_mb * 1024 * 1024
+async def upload(request: Request):
+    """Multipart form with one or more `files`."""
+    settings = request.app.state.settings
+    limit = settings.max_upload_mb * 1024 * 1024
+    too_large = HTTPException(413, f"The upload is larger than {settings.max_upload_mb} MB.")
+    max_body = limit + MULTIPART_SLACK_BYTES
+    try:
+        declared = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        raise HTTPException(400, "Invalid Content-Length.") from None
+    if declared > max_body:
+        raise too_large
+
+    slots = request.app.state.upload_slots
+    if not slots.acquire(blocking=False):
+        raise HTTPException(503, "The server is busy processing other uploads. Please try again in a minute.")
+    try:
+        received = 0
+        receive = request.receive
+
+        async def counted_receive():  # also bounds bodies sent without a Content-Length
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > max_body:
+                raise _TooLarge()
+            return message
+
+        try:
+            form = await Request(request.scope, counted_receive).form()
+        except _TooLarge:
+            raise too_large from None
+        try:
+            files = [f for f in form.getlist("files") if isinstance(f, UploadFile)]
+            if not files:
+                raise HTTPException(400, "Please choose at least one file to upload.")
+            return await run_in_threadpool(_process_upload, request, files, limit, too_large)
+        finally:
+            await form.close()
+    finally:
+        slots.release()
+
+
+def _process_upload(request: Request, files: list[UploadFile], limit: int, too_large: HTTPException) -> dict[str, Any]:
     received: list[tuple[str, bytes]] = []
     total = 0
     for f in files:
         data = f.file.read(limit + 1 - total)
         total += len(data)
         if total > limit:
-            raise HTTPException(413, f"The upload is larger than {request.app.state.settings.max_upload_mb} MB.")
+            raise too_large
         received.append((f.filename or "upload.csv", data))
     try:
         return _service(request).create(received)
@@ -77,8 +162,10 @@ def get_dataset(dataset_id: str, request: Request):
 def dashboard(dataset_id: str, request: Request, filters: Optional[str] = None):
     """filters: JSON list of {column, op, value}, e.g. [{"column":"customers.region","op":"in","value":["North"]}]."""
     try:
-        parsed = [Filter.model_validate(f) for f in json.loads(filters)] if filters else []
-    except (ValueError, TypeError, ValidationError) as e:
+        if filters and len(filters) > MAX_FILTERS_PARAM_CHARS:
+            raise ValueError("filters too long")
+        parsed = _filters_adapter.validate_python(json.loads(filters)) if filters else []
+    except (ValueError, TypeError, RecursionError, ValidationError) as e:
         raise HTTPException(400, "Invalid filters.") from e
     try:
         return _service(request).dashboard(dataset_id, parsed)
@@ -94,6 +181,11 @@ def run_query(dataset_id: str, body: QueryRequest, request: Request):
         raise _not_found() from None
     except QueryError as e:
         raise HTTPException(400, str(e)) from e
+    except QueryTimeout as e:
+        raise HTTPException(504, "The query took too long. Try fewer groups or a narrower filter.") from e
+    except duckdb.Error as e:
+        log.warning("Query on %s failed: %s", dataset_id, e)
+        raise HTTPException(400, "This query couldn't be run on this dataset.") from e
 
 
 @router.post("/{dataset_id}/chat")
@@ -103,6 +195,8 @@ def chat(dataset_id: str, body: ChatRequest, request: Request):
         service.store.meta(dataset_id)  # 404 before spending a question
     except DatasetNotFound:
         raise _not_found() from None
+    if service.llm is None:  # don't use up the visitor's questions when chat can't answer
+        raise HTTPException(503, "The chatbot is not configured on this server.")
     if not request.app.state.chat_limiter.allow(_client_ip(request)):
         raise HTTPException(429, "You've reached the hourly question limit. Please try again later.")
     try:

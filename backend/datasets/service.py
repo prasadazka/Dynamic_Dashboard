@@ -81,9 +81,6 @@ class DatasetService:
     def _profile(self, dataset_id: str) -> DatasetProfile:
         return DatasetProfile.model_validate(self.store.meta(dataset_id)["profile"])
 
-    def _plan(self, dataset_id: str) -> DashboardPlan:
-        return DashboardPlan.model_validate(self.store.meta(dataset_id)["plan"])
-
     def get(self, dataset_id: str) -> dict[str, Any]:
         meta = self.store.meta(dataset_id)
         profile = DatasetProfile.model_validate(meta["profile"])
@@ -105,7 +102,8 @@ class DatasetService:
         if not filters:
             computed = meta["dashboard"]
         else:
-            profile, plan = self._profile(dataset_id), self._plan(dataset_id)
+            profile = DatasetProfile.model_validate(meta["profile"])
+            plan = DashboardPlan.model_validate(meta["plan"])
             with open_readonly(self.store.db_path(dataset_id)) as con:
                 computed = execute_dashboard(con, profile, plan, list(filters))
         return {**computed, "filters": meta["filters"], "applied_filters": [f.model_dump() for f in filters]}

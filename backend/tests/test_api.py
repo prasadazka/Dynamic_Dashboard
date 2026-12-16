@@ -1,11 +1,15 @@
 import dataclasses
 import json
 
+import duckdb
+
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import Settings
+from backend import main as main_module
+from backend.datasets.db import QueryTimeout
 from backend.datasets.llm import LLMBusy
 from backend.datasets.store import DatasetStore, LocalBackend
 from backend.main import create_app
@@ -16,9 +20,8 @@ from backend.tests.fixtures import SAMPLE_FILES, retail_frames, retail_workbook,
 @pytest.fixture
 def make_client(tmp_path):
     def _make(llm=None, **overrides):
-        settings = dataclasses.replace(
-            Settings.from_env(), data_dir=tmp_path / "bucket", cache_dir=tmp_path / "cache", gcs_bucket="", **overrides
-        )
+        overrides = {"gcs_bucket": "", "on_cloud_run": False, "trusted_proxy_hops": 1, "cors_origins": [], **overrides}
+        settings = dataclasses.replace(Settings.from_env(), data_dir=tmp_path / "bucket", cache_dir=tmp_path / "cache", **overrides)
         store = DatasetStore(LocalBackend(settings.data_dir), settings.cache_dir)
         return TestClient(create_app(settings, llm=llm, store=store))
 
@@ -135,3 +138,245 @@ def test_chat_without_ai_is_503(make_client):
 
 def test_healthz(make_client):
     assert make_client().get("/healthz").json()["status"] == "ok"
+
+
+# ---------- hardening ----------
+def _busy_chat_client(make_client, **overrides):
+    """A client whose chat always reaches the LLM and gets 503 (busy), so allowed calls are 503 and limited ones 429."""
+    llm = FakeLLM(plan={})
+    client = make_client(llm=llm, **overrides)
+    meta = _upload(client, retail_workbook()).json()
+    llm.fail = LLMBusy("429")
+    return client, f"/api/datasets/{meta['id']}/chat"
+
+
+def test_rate_limit_uses_the_proxy_appended_ip_not_the_spoofable_first_entry(make_client):
+    client, url = _busy_chat_client(make_client, chat_per_ip_limit=2)
+    codes = [
+        client.post(url, json={"question": "hi"}, headers={"x-forwarded-for": f"10.0.0.{i}, 5.5.5.5"}).status_code
+        for i in range(3)
+    ]
+    assert codes == [503, 503, 429]
+
+
+def test_rate_limit_with_two_trusted_hops(make_client):
+    client, url = _busy_chat_client(make_client, chat_per_ip_limit=1, trusted_proxy_hops=2)
+    first = client.post(url, json={"question": "hi"}, headers={"x-forwarded-for": "1.1.1.1, 7.7.7.7, 35.0.0.1"})
+    second = client.post(url, json={"question": "hi"}, headers={"x-forwarded-for": "2.2.2.2, 7.7.7.7, 35.0.0.1"})
+    other = client.post(url, json={"question": "hi"}, headers={"x-forwarded-for": "8.8.8.8, 35.0.0.1"})
+    assert (first.status_code, second.status_code, other.status_code) == (503, 429, 503)
+
+
+def test_rate_limit_falls_back_to_the_peer_without_enough_forwarded_entries(make_client):
+    client, url = _busy_chat_client(make_client, chat_per_ip_limit=1, trusted_proxy_hops=2)
+    assert client.post(url, json={"question": "hi"}, headers={"x-forwarded-for": "1.1.1.1"}).status_code == 503
+    assert client.post(url, json={"question": "hi"}, headers={"x-forwarded-for": "2.2.2.2"}).status_code == 429
+
+
+def test_chat_without_ai_does_not_use_rate_limit_slots(make_client):
+    client = make_client(chat_per_ip_limit=1)
+    meta = _upload(client, retail_workbook()).json()
+    codes = [client.post(f"/api/datasets/{meta['id']}/chat", json={"question": "hi"}).status_code for _ in range(3)]
+    assert codes == [503, 503, 503]
+
+
+def _date_column(meta, table):
+    return next(f"{t['name']}.{c['name']}" for t in meta["tables"] if t["name"] == table for c in t["columns"] if c["dtype"] == "date")
+
+
+def test_query_bad_input_is_a_client_error(make_client, monkeypatch):
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/query"
+    base = {"base": "orders", "measures": [{"agg": "count"}]}
+
+    r = client.post(url, json={"query": {**base, "filters": [{"column": _date_column(meta, "orders"), "op": ">", "value": ["soon"]}]}})
+    assert r.status_code == 400, r.text
+    r = client.post(url, json={"query": base, "filters": [{"column": "customers.region", "op": "in", "value": [{"a": 1}]}]})
+    assert r.status_code in (400, 422), r.text
+    r = client.post(url, json={"query": {**base, "limit": -1}})
+    assert r.status_code in (400, 422), r.text
+
+    def boom(*args, **kwargs):
+        raise duckdb.BinderException("Binder Error: SELECT secret_sql FROM orders")
+
+    monkeypatch.setattr("backend.datasets.service.run_query", boom)
+    r = client.post(url, json={"query": base})
+    assert r.status_code == 400
+    assert "secret_sql" not in r.text and "Binder" not in r.text
+
+    def slow(*args, **kwargs):
+        raise QueryTimeout("The query took longer than 10 seconds: SELECT secret_sql")
+
+    monkeypatch.setattr("backend.datasets.service.run_query", slow)
+    r = client.post(url, json={"query": base})
+    assert r.status_code == 504
+    assert r.json()["detail"].startswith("The query took too long")
+    assert "secret_sql" not in r.text
+
+
+def test_payload_caps(make_client):
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    chat = f"/api/datasets/{meta['id']}/chat"
+    query = f"/api/datasets/{meta['id']}/query"
+    one = {"column": "customers.region", "op": "in", "value": ["North"]}
+
+    too_many_sql = {"question": "hi", "history": [{"question": "q", "answer": "a", "sql": ["SELECT 1"] * 6}]}
+    assert client.post(chat, json=too_many_sql).status_code == 422
+    too_long_sql = {"question": "hi", "history": [{"question": "q", "answer": "a", "sql": ["x" * 4001]}]}
+    assert client.post(chat, json=too_long_sql).status_code == 422
+    long_answer = {"question": "hi", "history": [{"question": "q", "answer": "a" * 8001}]}
+    assert client.post(chat, json=long_answer).status_code == 422
+    assert client.post(chat, json={"question": "hi", "filters": [one] * 21}).status_code == 422
+
+    base = {"base": "orders", "measures": [{"agg": "count"}]}
+    assert client.post(query, json={"query": base, "filters": [one] * 21}).status_code == 422
+    assert client.post(query, json={"query": {**base, "filters": [one] * 21}}).status_code == 422
+    many_values = {**one, "value": [f"v{i}" for i in range(101)]}
+    assert client.post(query, json={"query": base, "filters": [many_values]}).status_code == 422
+    assert client.post(query, json={"query": base, "filters": [one] * 20}).status_code == 200
+
+
+def test_dashboard_filters_param_is_bounded(make_client):
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/dashboard"
+    one = {"column": "customers.region", "op": "in", "value": ["North"]}
+    for bad in ["[" * 4001 + "]" * 4001, "[" * 3000 + "]" * 3000, json.dumps([one] * 21), json.dumps({"a": 1}), json.dumps([{**one, "value": [{"x": 1}]}])]:
+        assert client.get(url, params={"filters": bad}).status_code == 400
+    assert client.get(url, params={"filters": json.dumps([one])}).status_code == 200
+
+
+def test_upload_rejects_an_oversized_content_length_before_parsing(make_client, monkeypatch):
+    client = make_client(max_upload_mb=1)
+
+    def no_parse(*args, **kwargs):
+        raise AssertionError("the body must not be parsed")
+
+    monkeypatch.setattr("starlette.requests.Request.form", no_parse)
+    r = client.post(
+        "/api/datasets",
+        content=b"--x\r\n",
+        headers={"content-type": "multipart/form-data; boundary=x", "content-length": str(50 * 1024 * 1024)},
+    )
+    assert r.status_code == 413
+
+
+def test_upload_is_refused_while_all_upload_slots_are_busy(make_client):
+    client = make_client(max_concurrent_uploads=1)
+    slots = client.app.state.upload_slots
+    assert slots.acquire(blocking=False)
+    try:
+        r = _upload(client, sample_file(SAMPLE_FILES[0]))
+        assert r.status_code == 503
+        assert "busy processing other uploads" in r.json()["detail"]
+    finally:
+        slots.release()
+    assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 200
+    assert slots.acquire(blocking=False)  # the upload gave its slot back
+    slots.release()
+
+
+def test_upload_without_files_is_a_client_error(make_client):
+    client = make_client()
+    r = client.post("/api/datasets", data={"other": "x"})
+    assert r.status_code in (400, 422)
+
+
+@pytest.fixture
+def spa_client(make_client, tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html>INDEX</html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log('APP')", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("SECRET", encoding="utf-8")
+    monkeypatch.setattr(main_module, "FRONTEND_DIST", dist)
+    return make_client()
+
+
+def test_spa_serves_assets_and_index(spa_client):
+    assert "APP" in spa_client.get("/assets/app.js").text
+    for path in ["/", "/d/abc", "/assets/missing.js"]:
+        r = spa_client.get(path)
+        assert r.status_code == 200 and "INDEX" in r.text, path
+
+
+@pytest.mark.parametrize(
+    "path", ["/..%2Fsecret.txt", "/assets/..%2F..%2Fsecret.txt", "/%2e%2e/secret.txt", "/..%5Csecret.txt", "/C:%5CWindows%5Cwin.ini", "/c:/windows/win.ini"]
+)
+def test_spa_never_serves_files_outside_the_build(spa_client, path):
+    r = spa_client.get(path)
+    assert "SECRET" not in r.text
+    assert r.status_code in (200, 404)
+    if r.status_code == 200:
+        assert "INDEX" in r.text
+
+
+def test_spa_odd_paths_are_not_server_errors(spa_client):
+    for path in ["/%00", "/assets/%00app.js", "/" + "a" * 5000]:
+        r = spa_client.get(path)
+        assert r.status_code in (200, 404), path
+        if r.status_code == 200:
+            assert "INDEX" in r.text
+
+
+def test_unknown_api_paths_are_json_404(spa_client):
+    for path in ["/api", "/api/nope", "/api/datasets/x/y/z"]:
+        r = spa_client.get(path)
+        assert r.status_code == 404, path
+        assert r.headers["content-type"].startswith("application/json"), path
+
+
+def test_cors_is_off_by_default_and_configurable(make_client):
+    preflight = {"origin": "https://evil.example", "access-control-request-method": "POST"}
+    r = make_client().get("/healthz", headers={"origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in r.headers
+    client = make_client(cors_origins=["https://app.example"])
+    assert client.get("/healthz", headers={"origin": "https://app.example"}).headers["access-control-allow-origin"] == "https://app.example"
+    assert "access-control-allow-origin" not in client.options("/api/datasets", headers=preflight).headers
+
+
+def test_cloud_run_needs_a_bucket_and_hides_docs(make_client, monkeypatch):
+    with pytest.raises(RuntimeError, match="GCS_BUCKET"):
+        make_client(on_cloud_run=True)
+    client = make_client(on_cloud_run=True, gcs_bucket="some-bucket")
+    # With a built SPA these paths fall through to index.html; either way no docs or schema are served.
+    assert "swagger" not in client.get("/docs").text.lower()
+    assert '"openapi"' not in client.get("/openapi.json").text
+    assert '"openapi"' in make_client().get("/openapi.json").text
+
+
+def test_settings_from_env(monkeypatch):
+    monkeypatch.setenv("K_SERVICE", "savant")
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "2")
+    monkeypatch.setenv("MAX_CONCURRENT_UPLOADS", "3")
+    monkeypatch.setenv("CORS_ORIGINS", " https://a.example , ,https://b.example")
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    s = Settings.from_env()
+    assert s.on_cloud_run is True
+    assert s.trusted_proxy_hops == 2 and s.max_concurrent_uploads == 3
+    assert s.cors_origins == ["https://a.example", "https://b.example"]
+    assert s.gcp_project is None
+    monkeypatch.delenv("K_SERVICE")
+    monkeypatch.delenv("TRUSTED_PROXY_HOPS")
+    monkeypatch.delenv("MAX_CONCURRENT_UPLOADS")
+    monkeypatch.delenv("CORS_ORIGINS")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-project")
+    s = Settings.from_env()
+    assert (s.on_cloud_run, s.trusted_proxy_hops, s.max_concurrent_uploads, s.cors_origins, s.gcp_project) == (False, 1, 2, [], "my-project")
+
+
+def test_upload_without_content_length_is_still_bounded(make_client):
+    client = make_client(max_upload_mb=1)
+
+    def body():
+        yield b"--x\r\nContent-Disposition: form-data; name=\"files\"; filename=\"big.csv\"\r\n\r\n"
+        for _ in range(40):
+            yield b"1,2\n" * 16_384  # 64 KiB each, 2.5 MiB in all
+        yield b"\r\n--x--\r\n"
+
+    r = client.post("/api/datasets", content=body(), headers={"content-type": "multipart/form-data; boundary=x"})
+    assert r.status_code == 413
+    assert client.app.state.upload_slots.acquire(blocking=False)
+    client.app.state.upload_slots.release()
