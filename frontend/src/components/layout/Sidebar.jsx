@@ -3,11 +3,13 @@ import { Link, useLocation } from 'react-router-dom'
 import { FiHome, FiUpload } from 'react-icons/fi'
 import { getTheme, gradientCss } from '../../utils/domainTheme'
 
-const Sidebar = ({ isOpen }) => {
+// wide (md and up): a rail that expands in place. Narrow: an overlay drawer, inert while closed.
+const Sidebar = ({ isOpen, wide = true }) => {
   const location = useLocation()
   const { domain, datasetId } = useSelector((state) => state.ui)
   const theme = getTheme(domain)
   const ThemeIcon = theme.Icon
+  const hidden = !wide && !isOpen
 
   const navItems = [
     { Icon: FiUpload, label: 'Upload', path: '/' },
@@ -16,8 +18,12 @@ const Sidebar = ({ isOpen }) => {
 
   return (
     <aside
-      className={`bg-white shadow-lg z-20 transition-all duration-300 ease-in-out ${
-        isOpen ? 'w-64' : 'w-0 -ml-64 md:w-16 md:ml-0'
+      aria-hidden={hidden || undefined}
+      inert={hidden ? '' : undefined}
+      className={`bg-white shadow-lg transition-all duration-300 ease-in-out ${
+        wide
+          ? `relative z-20 flex-shrink-0 ${isOpen ? 'w-64' : 'w-16'}`
+          : `fixed inset-y-0 left-0 z-30 w-64 ${isOpen ? 'translate-x-0' : '-translate-x-full invisible'}`
       }`}
     >
       <div className="flex flex-col h-full">
@@ -52,7 +58,7 @@ const Sidebar = ({ isOpen }) => {
                 }`}
                 style={active ? { background: gradientCss(theme) } : undefined}
               >
-                <Icon className="w-5 h-5 flex-shrink-0" />
+                <Icon className="w-5 h-5 flex-shrink-0" aria-hidden="true" />
                 <span className={`ml-3 ${isOpen ? 'block' : 'hidden md:block md:ml-0 md:sr-only'}`}>{label}</span>
               </Link>
             )

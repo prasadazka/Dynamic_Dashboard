@@ -11,6 +11,35 @@ export function toFilters(state) {
   })
 }
 
+// Keeps only columns offered in dashboard.filters, with values of the right shape (e.g. from the URL).
+export function sanitizeFilterState(state, options = []) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return {}
+  const out = {}
+  for (const opt of options) {
+    const v = state[opt.column]
+    if (opt.kind === 'date' && v && typeof v === 'object') {
+      const day = (d) => (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : '')
+      if (day(v.from) || day(v.to)) out[opt.column] = { from: day(v.from), to: day(v.to) }
+    } else if (opt.kind !== 'date' && typeof v === 'string' && v) {
+      out[opt.column] = v
+    }
+  }
+  return out
+}
+
+// Per-card note: which active filters didn't apply (card.skipped_filters), or that none did.
+export function filterNote(card, filters, options = []) {
+  const active = [...new Set(filters.map((f) => f.column))]
+  if (!active.length || card.error) return null
+  const skipped = Array.isArray(card.skipped_filters) ? [...new Set(card.skipped_filters)] : null
+  if (skipped === null) return card.filtered ? null : 'Not affected by the current filters'
+  if (active.every((c) => skipped.includes(c))) return 'Not affected by the current filters'
+  if (!skipped.length) return null
+  const names = skipped.map((c) => options.find((o) => o.column === c)?.label || c.split('.').pop())
+  const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0]
+  return `${list} ${names.length > 1 ? "filters don't" : "filter doesn't"} apply here`
+}
+
 const FilterBar = ({ options, value, onChange }) => {
   if (!options?.length) return null
   const active = toFilters(value).length > 0
@@ -69,7 +98,7 @@ const FilterBar = ({ options, value, onChange }) => {
           onClick={() => onChange({})}
           className="mb-1 inline-flex items-center gap-1 text-xs text-gray-500 hover:text-gray-800"
         >
-          <FiX className="w-3.5 h-3.5" /> Clear filters
+          <FiX className="w-3.5 h-3.5" aria-hidden="true" /> Clear filters
         </button>
       )}
     </div>

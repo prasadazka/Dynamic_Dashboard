@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { FiUploadCloud, FiFile, FiX, FiAlertCircle } from 'react-icons/fi'
+import { FiUploadCloud, FiFile, FiX, FiAlertCircle, FiInfo } from 'react-icons/fi'
 import { uploadDataset } from '../../api/datasets'
 
 const ACCEPTED = ['.csv', '.xlsx', '.xlsm']
@@ -15,6 +15,7 @@ const FileUpload = () => {
   const [dragActive, setDragActive] = useState(false)
   const [stage, setStage] = useState(null)
   const [error, setError] = useState(null)
+  const [notice, setNotice] = useState(null)
   const inputRef = useRef(null)
   const navigate = useNavigate()
   const busy = stage !== null
@@ -27,17 +28,32 @@ const FileUpload = () => {
 
   const addFiles = (list) => {
     const incoming = Array.from(list || [])
-    const rejected = incoming.filter((f) => !ACCEPTED.includes(extension(f.name)))
+    const oldExcel = incoming.filter((f) => extension(f.name) === '.xls')
+    const rejected = incoming.filter((f) => !ACCEPTED.includes(extension(f.name)) && extension(f.name) !== '.xls')
     const accepted = incoming.filter((f) => ACCEPTED.includes(extension(f.name)))
-    setError(
-      rejected.length
-        ? `${rejected.map((f) => f.name).join(', ')}: only .csv, .xlsx and .xlsm files are supported.`
-        : null,
-    )
-    setFiles((current) => {
-      const names = new Set(current.map((f) => f.name))
-      return [...current, ...accepted.filter((f) => !names.has(f.name))]
+    const problems = []
+    if (oldExcel.length) {
+      problems.push(`${oldExcel.map((f) => f.name).join(', ')}: the old .xls format isn't supported. Open it in Excel and save it as .xlsx.`)
+    }
+    if (rejected.length) problems.push(`${rejected.map((f) => f.name).join(', ')}: only .csv, .xlsx and .xlsm files are supported.`)
+    setError(problems.length ? problems.join(' ') : null)
+    // Files are keyed by name (the server names tables after them): a repeated name is skipped, with a notice.
+    const names = new Set(files.map((f) => f.name))
+    const added = []
+    const duplicates = []
+    accepted.forEach((f) => {
+      if (names.has(f.name)) duplicates.push(f.name)
+      else {
+        names.add(f.name)
+        added.push(f)
+      }
     })
+    setNotice(duplicates.length ? `Already added, skipped: ${[...new Set(duplicates)].join(', ')}. Rename a file to upload both.` : null)
+    setFiles((current) => [...current, ...added])
+  }
+
+  const openPicker = () => {
+    if (!busy) inputRef.current?.click()
   }
 
   const handleDrag = (e) => {
@@ -77,37 +93,56 @@ const FileUpload = () => {
 
       {error && (
         <div role="alert" className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 rounded-md flex items-start gap-2">
-          <FiAlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+          <FiAlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" aria-hidden="true" />
           <p className="text-sm">{error}</p>
         </div>
       )}
+      {notice && (
+        <div role="status" className="mb-4 p-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-md flex items-start gap-2">
+          <FiInfo className="w-5 h-5 flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-sm">{notice}</p>
+        </div>
+      )}
 
+      <input
+        ref={inputRef}
+        type="file"
+        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        accept={ACCEPTED.join(',')}
+        multiple
+        onChange={(e) => {
+          addFiles(e.target.files)
+          e.target.value = ''
+        }}
+        disabled={busy}
+      />
       <div
-        className={`border-2 border-dashed rounded-lg p-10 text-center cursor-pointer transition-colors ${
+        role="button"
+        tabIndex={busy ? -1 : 0}
+        aria-disabled={busy || undefined}
+        aria-label="Choose CSV or Excel files to upload, or drop them here"
+        aria-describedby="upload-hint"
+        className={`border-2 border-dashed rounded-lg p-10 text-center cursor-pointer transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-primary-300 focus-visible:border-primary-600 ${
           dragActive ? 'border-primary-500 bg-primary-50' : 'border-gray-300 hover:border-primary-400'
         } ${busy ? 'opacity-50 pointer-events-none' : ''}`}
         onDragEnter={handleDrag}
         onDragOver={handleDrag}
         onDragLeave={handleDrag}
         onDrop={handleDrop}
-        onClick={() => inputRef.current?.click()}
+        onClick={openPicker}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            openPicker()
+          }
+        }}
       >
-        <input
-          ref={inputRef}
-          type="file"
-          className="hidden"
-          accept={ACCEPTED.join(',')}
-          multiple
-          onChange={(e) => {
-            addFiles(e.target.files)
-            e.target.value = ''
-          }}
-          disabled={busy}
-        />
         <div className="flex flex-col items-center justify-center space-y-3">
-          <FiUploadCloud className="w-14 h-14 text-gray-400" />
+          <FiUploadCloud className="w-14 h-14 text-gray-400" aria-hidden="true" />
           <p className="text-lg text-gray-600">Drag and drop files here, or click to browse</p>
-          <p className="text-sm text-gray-500">
+          <p id="upload-hint" className="text-sm text-gray-500">
             CSV or Excel. Several files or a workbook with several sheets are fine: related sheets are linked automatically.
           </p>
         </div>
@@ -119,7 +154,7 @@ const FileUpload = () => {
             {files.map((file) => (
               <li key={file.name} className="flex items-center justify-between py-2">
                 <div className="flex items-center min-w-0">
-                  <FiFile className="w-5 h-5 text-primary-600 mr-3 flex-shrink-0" />
+                  <FiFile className="w-5 h-5 text-primary-600 mr-3 flex-shrink-0" aria-hidden="true" />
                   <div className="min-w-0">
                     <p className="font-medium text-gray-800 truncate">{file.name}</p>
                     <p className="text-xs text-gray-500">{(file.size / 1024).toFixed(1)} KB</p>
@@ -132,7 +167,7 @@ const FileUpload = () => {
                   onClick={() => setFiles((current) => current.filter((f) => f !== file))}
                   disabled={busy}
                 >
-                  <FiX className="w-5 h-5" />
+                  <FiX className="w-5 h-5" aria-hidden="true" />
                 </button>
               </li>
             ))}

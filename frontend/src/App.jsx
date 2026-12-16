@@ -1,4 +1,4 @@
-import { Routes, Route, Link } from 'react-router-dom'
+import { Routes, Route, Link, useParams } from 'react-router-dom'
 import Upload from './pages/Upload'
 import DatasetPage from './pages/DatasetPage'
 import Layout from './components/layout/Layout'
@@ -10,12 +10,18 @@ const NotFound = () => (
   </div>
 )
 
+// A fresh page (state, filters, chat) per dataset id.
+const DatasetRoute = () => {
+  const { id } = useParams()
+  return <DatasetPage key={id} />
+}
+
 function App() {
   return (
     <Layout>
       <Routes>
         <Route path="/" element={<Upload />} />
-        <Route path="/d/:id" element={<DatasetPage />} />
+        <Route path="/d/:id" element={<DatasetRoute />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </Layout>

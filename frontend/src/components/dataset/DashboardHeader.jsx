@@ -2,18 +2,18 @@ import { useState } from 'react'
 import { FiLink, FiAlertTriangle, FiCopy, FiCheck } from 'react-icons/fi'
 
 const DashboardHeader = ({ dataset, theme }) => {
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState(null) // null | 'ok' | 'failed'
   const label = (name) => dataset.tables.find((t) => t.name === name)?.label || name
   const ThemeIcon = theme.Icon
 
   const copyLink = async () => {
     try {
       await navigator.clipboard.writeText(window.location.href)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
+      setCopied('ok')
     } catch {
-      /* clipboard blocked: the URL is still in the address bar */
+      setCopied('failed') // clipboard blocked: the URL is still in the address bar
     }
+    setTimeout(() => setCopied(null), 3000)
   }
 
   return (
@@ -31,14 +31,19 @@ const DashboardHeader = ({ dataset, theme }) => {
             {dataset.summary && <p className="text-sm text-gray-600 mt-1">{dataset.summary}</p>}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={copyLink}
-          className="flex-shrink-0 inline-flex items-center gap-1.5 text-xs font-medium text-gray-600 border border-gray-200 rounded-lg px-3 py-1.5 hover:bg-gray-50"
-        >
-          {copied ? <FiCheck className="w-3.5 h-3.5" /> : <FiCopy className="w-3.5 h-3.5" />}
-          {copied ? 'Copied' : 'Copy link'}
-        </button>
+        <div className="flex-shrink-0 flex flex-col items-end gap-1">
+          <button
+            type="button"
+            onClick={copyLink}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-600 border border-gray-200 rounded-lg px-3 py-1.5 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+          >
+            {copied === 'ok' ? <FiCheck className="w-3.5 h-3.5" aria-hidden="true" /> : <FiCopy className="w-3.5 h-3.5" aria-hidden="true" />}
+            {copied === 'ok' ? 'Copied' : 'Copy link'}
+          </button>
+          <span role="status" className={copied === 'failed' ? 'text-[11px] text-red-700 max-w-[12rem] text-right' : 'sr-only'}>
+            {copied === 'failed' ? "Couldn't copy. Copy the address from the address bar instead." : copied === 'ok' ? 'Link copied' : ''}
+          </span>
+        </div>
       </div>
 
       <div className="mt-4 flex flex-wrap gap-2 text-xs text-gray-600">
@@ -53,8 +58,8 @@ const DashboardHeader = ({ dataset, theme }) => {
         <p className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-600">
           <FiLink className="w-3.5 h-3.5 text-gray-400" aria-hidden="true" />
           <span className="text-gray-500">Linked:</span>
-          {dataset.links.map((l) => (
-            <span key={`${l.from_table}.${l.from_column}`}>
+          {dataset.links.map((l, i) => (
+            <span key={`${i}-${l.from_table}.${l.from_column}`}>
               {label(l.from_table)}.{l.from_column} → {label(l.to_table)}
             </span>
           ))}
@@ -63,8 +68,8 @@ const DashboardHeader = ({ dataset, theme }) => {
 
       {dataset.warnings.length > 0 && (
         <div className="mt-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 space-y-0.5">
-          {dataset.warnings.map((w) => (
-            <p key={w} className="flex items-start gap-1.5">
+          {dataset.warnings.map((w, i) => (
+            <p key={`${i}-${w}`} className="flex items-start gap-1.5">
               <FiAlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" aria-hidden="true" />
               {w}
             </p>
