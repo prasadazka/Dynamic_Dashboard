@@ -245,6 +245,11 @@ export function ChartBody({ chart, accent, height = 260, currency = null }) {
   )
 }
 
+// Shown under a chart or table the backend cut short (`truncated: true`).
+export function TruncatedNote({ count }) {
+  return <p className="mt-1 text-[11px] text-gray-400">Showing the first {count} rows only.</p>
+}
+
 const ChartCard = ({ chart, accent, currency = null, filterNote = null }) => {
   const [showTable, setShowTable] = useState(false)
   const info = useInfoNote()
@@ -282,6 +287,7 @@ const ChartCard = ({ chart, accent, currency = null, filterNote = null }) => {
         ) : (
           <ChartBody chart={chart} accent={accent} currency={currency} />
         )}
+        {chart.truncated && !chart.error && chart.rows?.length > 0 && <TruncatedNote count={chart.rows.length} />}
       </div>
     </div>
   )

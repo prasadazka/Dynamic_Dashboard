@@ -1,11 +1,13 @@
 import { FiArrowUpRight, FiArrowDownRight, FiMinus } from 'react-icons/fi'
-import { formatCell, formatChange, formatValue } from '../../utils/format'
+import { formatCell, formatChange, formatPoints, formatValue } from '../../utils/format'
 import { InfoButton, InfoText, useInfoNote } from './InfoNote'
 
 const KpiCard = ({ kpi, currency = null, filterNote = null }) => {
   const info = useInfoNote()
   const trend = kpi.trend
-  const change = trend?.change_pct
+  // Percent KPIs carry the change in percentage points ("+1.0 pts"); show that rather than the relative %.
+  const points = Number.isFinite(trend?.change_points) ? trend.change_points : null
+  const change = points ?? trend?.change_pct
   const TrendIcon = change > 0 ? FiArrowUpRight : change < 0 ? FiArrowDownRight : FiMinus
   const period = (p) => formatCell(p, trend?.grain || null)
 
@@ -25,7 +27,7 @@ const KpiCard = ({ kpi, currency = null, filterNote = null }) => {
       {change !== null && change !== undefined && (
         <p className="mt-1 flex items-center gap-1 text-xs text-gray-600">
           <TrendIcon className="w-3.5 h-3.5" aria-hidden="true" />
-          <span className="font-semibold tabular-nums">{formatChange(change)}</span>
+          <span className="font-semibold tabular-nums">{points !== null ? formatPoints(points) : formatChange(change)}</span>
           <span className="text-gray-400 truncate">
             {period(trend.period)} vs {period(trend.previous_period)}
           </span>

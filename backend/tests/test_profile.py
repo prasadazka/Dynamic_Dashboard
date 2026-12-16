@@ -222,3 +222,31 @@ def test_bare_id_matches_singular_table_name():
     orders = RawTable("orders", "orders", "o.csv", pd.DataFrame({"customer_id": [f"C{i % 30}" for i in range(90)], "amount": list(range(90))}), {"customer_id": "customerId", "amount": "amount"}, {})
     links = profile_dataset([orders, customers]).links
     assert [(l.from_table, l.from_column, l.to_table, l.to_column) for l in links] == [("orders", "customer_id", "customers", "id")]
+
+
+def _csv(name: str, df: pd.DataFrame):
+    return name, df.to_csv(index=False).encode()
+
+
+def test_currency_code_from_symbols():
+    df = pd.DataFrame({
+        "orderId": [f"O{i:03d}" for i in range(30)],
+        "amount": [f"€{10 + i}.50" for i in range(30)],
+        "fee": [f"${i}" if i % 2 else f"€{i}" for i in range(30)],  # mixed symbols
+        "price": [10.0 + i for i in range(30)],  # currency by name only, no symbol
+        "margin": [f"{i}%" for i in range(30)],
+    })
+    t = _profile(_csv("sales.csv", df)).tables[0]
+    assert (t.column("amount").hint, t.column("amount").currency) == ("currency", "EUR")
+    assert (t.column("fee").hint, t.column("fee").currency) == ("currency", None)
+    assert (t.column("price").hint, t.column("price").currency) == ("currency", None)
+    assert (t.column("margin").hint, t.column("margin").currency) == ("percent", None)
+    assert t.column("order_id").currency is None
+
+
+def test_currency_code_needs_a_currency_measure():
+    from backend.datasets.convert import coerce_series
+
+    s, hint = coerce_series(pd.Series(["$5", "$7", "$9"] * 10))
+    assert profile_column("amount", "amount", s, hint).currency == "USD"
+    assert profile_column("amount", "amount", s).currency is None  # no value hint: no code

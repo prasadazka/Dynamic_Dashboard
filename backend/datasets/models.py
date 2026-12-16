@@ -16,6 +16,7 @@ class ColumnProfile(BaseModel):
     dtype: DType
     role: Role
     hint: Optional[Hint] = None
+    currency: Optional[str] = None  # ISO code ('USD') when a currency column's values all use one symbol
     null_pct: float = 0.0
     distinct: int = 0
     min: Any = None

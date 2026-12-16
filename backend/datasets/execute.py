@@ -14,6 +14,7 @@ from .query import Compiled, Filter, Measure, Query, QueryError, Sort, compile_q
 
 log = logging.getLogger(__name__)
 _ADDITIVE = {"sum", "count", "count_distinct"}
+_MONEY = {"sum", "avg", "min", "max"}  # aggregates that keep a currency column's unit
 MAX_SERIES = 6
 PIE_SLICES = 8
 MAX_BARS = 12  # x categories of a stacked bar (top by total)
@@ -30,6 +31,31 @@ def infer_format(q: Query, profile: DatasetProfile) -> str:
     except QueryError:
         return "number"
     return {"currency": "currency", "percent": "percent"}.get(col.hint or "", "number")
+
+
+def currency_of(q: Query, profile: DatasetProfile, fmt: str) -> Optional[str]:
+    """ISO code of the money a currency-format result is in: every measure a sum/avg/min/max of a
+    currency column whose values used the same symbol. None for counts, ratios and unknown codes."""
+    if fmt != "currency":
+        return None
+    codes = set()
+    for m in q.measures:
+        if m.agg not in _MONEY or not m.column:
+            return None
+        try:
+            _, col = resolve_column(m.column, profile, q.base)
+        except QueryError:
+            return None
+        if col.hint != "currency" or not col.currency:
+            return None
+        codes.add(col.currency)
+    return codes.pop() if len(codes) == 1 else None
+
+
+def _with_currency(out: dict[str, Any], q: Query, profile: DatasetProfile) -> None:
+    code = currency_of(q, profile, out["format"])
+    if code:
+        out["currency"] = code
 
 
 def _scale(m: Measure, base: str, fmt: str, profile: DatasetProfile) -> float:
@@ -109,6 +135,7 @@ def _kpi(con, profile: DatasetProfile, k: KpiSpec, filters: list[Filter]) -> dic
         "filtered": False,
         "skipped_filters": [],
     }
+    _with_currency(out, k.query, profile)
     try:
         compiled = compile_query(k.query, profile, filters)
         _, rows, _ = run_query(con, compiled.sql, compiled.params, max_rows=1)
@@ -188,19 +215,24 @@ def _chart(con, profile: DatasetProfile, c: ChartSpec, filters: list[Filter]) ->
         "x": None,
         "series": [],
         "rows": [],
+        "pivoted": False,
         "filtered": False,
         "skipped_filters": [],
     }
     q = c.query
+    _with_currency(out, q, profile)
+    dated = bool(q.group_by and q.group_by[0].grain)
+    if dated and c.type != "table":
+        out["x_grain"] = q.group_by[0].grain  # as validated: after any coarsening
     try:
         factors = [_scale(m, q.base, out["format"], profile) for m in q.measures]
         additive = q.measures[0].agg in _ADDITIVE
-        dated = bool(q.group_by and q.group_by[0].grain)
         if c.type == "stacked_bar" or (c.type == "line" and len(q.group_by) == 2):
             body, compiled = _unlimited(q.model_copy(update={"sort": None}), profile, filters)
             groups, measures = compiled.groups, compiled.measures
             cap = MAX_LINE_PERIODS if c.type == "line" else MAX_BAR_PERIODS if dated else MAX_BARS
             out.update(_pivot(con, body, compiled.params, groups[0], groups[1], measures[0], recent=dated, x_cap=cap, additive=additive, factor=factors[0]))
+            out.update(pivoted=True, series_by=q.group_by[1].column)  # series are values of this column
         elif c.type == "pie":
             body, compiled = _unlimited(q.model_copy(update={"sort": None}), profile, filters)
             groups, measures = compiled.groups, compiled.measures

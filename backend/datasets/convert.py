@@ -22,6 +22,8 @@ NA_TOKENS = {
     "#n/a", "#div/0!", "#value!", "#ref!", "#name?", "#num!", "#null!",
 }
 _CURRENCY = "$€£₹¥"
+_CURRENCY_CODES = {"$": "USD", "€": "EUR", "£": "GBP", "₹": "INR", "¥": "JPY"}
+_CURRENCY_SYMBOL = re.compile(f"[{re.escape(_CURRENCY)}]")
 _BOOL_TRUE = {"true", "yes", "y"}
 _BOOL_FALSE = {"false", "no", "n"}
 _PLAIN_NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
@@ -36,6 +38,28 @@ _DATE_LIKE = re.compile(
 )
 _NUMERIC_DATE = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-]\d{4}(?!\d)")
 _EXTRA_DATE_FORMATS = ("%d-%b-%y",)  # formats pandas cannot infer by itself
+
+
+class ValueHint(str):
+    """A coerce_series hint: equal to the plain string ('currency', 'percent'), so callers keep
+    comparing and storing it as a str. A currency hint also carries .currency, the ISO code of the
+    one symbol its values use (None when they mix symbols); read it with currency_code()."""
+
+    currency: Optional[str] = None
+
+
+def currency_code(hint: Optional[str]) -> Optional[str]:
+    """ISO code ('USD') carried by a coerce_series currency hint; None for any other hint."""
+    return getattr(hint, "currency", None) if hint == "currency" else None
+
+
+def _currency_hint(marked: pd.Series) -> ValueHint:
+    """'currency' hint for the values that carried a currency symbol, with the code when they all use one."""
+    hint = ValueHint("currency")
+    symbols = set(marked.str.findall(_CURRENCY_SYMBOL).explode().dropna())
+    if len(symbols) == 1:
+        hint.currency = _CURRENCY_CODES[symbols.pop()]
+    return hint
 
 
 def _strip_parens(t: str) -> tuple[bool, str]:
@@ -102,7 +126,8 @@ def _clean_text(series: pd.Series) -> pd.Series:
 
 
 def coerce_series(series: pd.Series) -> tuple[pd.Series, Optional[str]]:
-    """Return (typed series, value hint). Hint is 'currency' or 'percent' when most values carry it."""
+    """Return (typed series, value hint). Hint is 'currency' or 'percent' when most values carry it;
+    a currency hint is a ValueHint whose ISO code currency_code() reads."""
     if pd.api.types.is_bool_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
         return series, None
     if pd.api.types.is_integer_dtype(series):
@@ -141,6 +166,8 @@ def coerce_series(series: pd.Series) -> tuple[pd.Series, Optional[str]]:
             for candidate in ("currency", "percent"):
                 if (hints == candidate).mean() >= 0.5:
                     hint = candidate
+            if hint == "currency":
+                hint = _currency_hint(present[hints.index[hints == "currency"]])
             numbers = pd.Series(float("nan"), index=text.index, dtype=float)
             numbers.loc[values[ok].index] = values[ok].astype(float)
             return _maybe_integer(numbers), hint

@@ -201,6 +201,12 @@ def test_analytical_sql_actually_runs(retail):
         ("SELECT rpad(status, 400000000, 'b') FROM orders", "pad"),
         ("SELECT list_resize([1], 100000000)", "list_resize"),
         ("SELECT array_resize([1], 100000000)", "array_resize"),
+        # printf/format pad to any width: one call builds a huge string
+        ("SELECT printf('%0*d', 400000000, 1)", "printf|format"),
+        ("SELECT printf('%400000000s', status) FROM orders", "printf|format"),
+        ("SELECT format('{:>400000000}', 'a')", "printf|format"),
+        ("SELECT length(FORMAT('{}', status)) FROM orders", "printf|format"),
+        ("SELECT * FROM orders WHERE status = printf('%s', 'paid')", "printf|format"),
         ("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT * FROM t", "RECURSIVE"),
         ("SELECT 1 FROM orders WHERE " + " OR ".join(["status = 'x'"] * 2000), "too long"),
     ],

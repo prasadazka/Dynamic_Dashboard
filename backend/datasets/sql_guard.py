@@ -19,9 +19,14 @@ _FORBIDDEN_FUNCTIONS = {
     # Generators: one call can build a huge list or string without checking for
     # interrupts, so the query timeout doesn't stop it (list_sum(range(5e7)) ran 30s+).
     "range", "generate_series", "repeat", "repeat_row", "lpad", "rpad", "list_resize", "array_resize",
+    # printf('%400000000s', x) and format('{:>400000000}', x) pad to any width the same way.
+    "printf", "format",
 }
-# sqlglot normalises some of those names (range -> GenerateSeries, lpad -> Pad), so match the node types too.
+# sqlglot normalises some of those names (range -> GenerateSeries, lpad -> Pad, printf -> Format),
+# so match the node types too.
 _FORBIDDEN_NODES = {exp.GenerateSeries: "range", exp.Repeat: "repeat", exp.Pad: "lpad/rpad"}
+if hasattr(exp, "Format"):  # older sqlglot parses printf/format as Anonymous, caught by name
+    _FORBIDDEN_NODES[exp.Format] = "printf/format"
 # DuckDB's catalog views and table functions: never a dataset table.
 _SYSTEM_PREFIXES = ("duckdb_", "sqlite_", "pragma_", "pg_")
 _SYSTEM_NAMES = {"information_schema"}

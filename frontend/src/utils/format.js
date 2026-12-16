@@ -134,6 +134,13 @@ export function formatChange(pct) {
   return text !== '0%' && pct > 0 ? `+${text}` : text
 }
 
+// Change of a percent KPI in percentage points: 1 -> "+1.0 pts".
+export function formatPoints(points) {
+  if (points === null || points === undefined || !Number.isFinite(points)) return null
+  const text = noNegZero(points.toLocaleString(LOCALE, { minimumFractionDigits: 1, maximumFractionDigits: 1 }))
+  return `${text !== '0.0' && points > 0 ? '+' : ''}${text} pts`
+}
+
 // Column refs only: "orders.total_amount" / "total_amount_month" -> "Total Amount Month".
 // Not for data values (series keys, categories), which are shown verbatim.
 export function prettyName(name) {

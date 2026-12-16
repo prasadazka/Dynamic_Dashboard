@@ -510,3 +510,74 @@ def test_percent_kpi_trend_reports_change_in_points(tmp_path):
     trend = _run(data, raw)["kpis"][0]["trend"]
     assert (trend["latest"], trend["previous"]) == pytest.approx((3.0, 2.0))
     assert trend["change_pct"] == pytest.approx(50.0) and trend["change_points"] == pytest.approx(1.0)
+
+
+# ---------- fields for the frontend: x grain, pivot series, currency code ----------
+def test_charts_report_x_grain_and_pivot_series(big):
+    raw = _plan(charts=[
+        {"title": "Daily revenue", "type": "line", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.amount", "as": "rev"}], "group_by": [{"column": "orders.order_date", "grain": "day"}]}},
+        {"title": "Orders by month and region", "type": "line", "query": {"base": "orders", "measures": [{"agg": "count", "as": "n"}], "group_by": [{"column": "orders.order_date", "grain": "month"}, {"column": "orders.region"}]}},
+        {"title": "Revenue by quarter and region", "type": "stacked_bar", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.amount", "as": "rev"}], "group_by": [{"column": "orders.order_date", "grain": "quarter"}, {"column": "orders.region"}]}},
+        {"title": "Revenue by region and category", "type": "stacked_bar", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.amount", "as": "rev"}], "group_by": [{"column": "orders.region"}, {"column": "orders.category"}]}},
+        {"title": "Revenue by year", "type": "bar", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.amount", "as": "rev"}], "group_by": [{"column": "orders.order_date", "grain": "year"}]}},
+        {"title": "Revenue by region", "type": "bar", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.amount", "as": "rev"}], "group_by": [{"column": "orders.region"}]}},
+        {"title": "Orders by region", "type": "pie", "query": {"base": "orders", "measures": [{"agg": "count", "as": "n"}], "group_by": [{"column": "orders.region"}]}},
+        {"title": "Top categories", "type": "table", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.amount", "as": "rev"}], "group_by": [{"column": "orders.category"}], "sort": {"by": "rev", "dir": "desc"}, "limit": 5}},
+    ])
+    daily, multi, stacked_q, stacked, yearly, bar, pie, table = _run(big, raw)["charts"]
+    assert daily["x_grain"] == "month"  # the grain used after coarsening, not the one asked for
+    assert (multi["x_grain"], multi["pivoted"], multi["series_by"]) == ("month", True, "orders.region")
+    assert (stacked_q["x_grain"], stacked_q["pivoted"], stacked_q["series_by"]) == ("quarter", True, "orders.region")
+    assert (stacked["pivoted"], stacked["series_by"]) == (True, "orders.category") and "x_grain" not in stacked
+    assert (yearly["x_grain"], yearly["pivoted"]) == ("year", False) and "series_by" not in yearly
+    for chart in (daily, bar, pie, table):
+        assert chart["pivoted"] is False and "series_by" not in chart
+    for chart in (bar, pie, table):
+        assert "x_grain" not in chart
+
+
+def _money(tmp_path, amounts, name="sales.csv"):
+    df = _daily("2024-01-01", "2024-03-31")
+    df["amount"] = [amounts[i % len(amounts)] for i in range(len(df))]
+    df["unitPrice"] = [10.0 + i % 3 for i in range(len(df))]  # currency by name, no symbol
+    df["units"] = [1 + i % 4 for i in range(len(df))]
+    return _frame(tmp_path, df, name)
+
+
+def _measure_kpi(t: str, measure: dict, fmt=None) -> dict:
+    k = {"label": "k", "query": {"base": t, "measures": [measure]}}
+    return {**k, "format": fmt} if fmt else k
+
+
+def test_currency_code_on_money_kpis_and_charts(tmp_path):
+    data = _money(tmp_path, ["€10.50", "€7", "€1,200"])
+    t = data.profile.tables[0].name
+    col = f"{t}.amount"
+    kpis = [_measure_kpi(t, {"agg": agg, "column": col, "as": "v"}) for agg in ("sum", "avg", "min", "max")]
+    kpis += [
+        _measure_kpi(t, {"agg": "count", "as": "v"}),
+        _measure_kpi(t, {"agg": "count_distinct", "column": col, "as": "v"}),
+        _measure_kpi(t, {"agg": "ratio", "numerator": {"agg": "sum", "column": col}, "denominator": {"agg": "sum", "column": f"{t}.units"}, "as": "v"}, fmt="currency"),
+        _measure_kpi(t, {"agg": "sum", "column": f"{t}.unit_price", "as": "v"}),  # no symbol in the data
+        _measure_kpi(t, {"agg": "sum", "column": col, "as": "v"}, fmt="number"),  # not shown as money
+    ]
+    charts = [
+        {"title": "Revenue by month", "type": "line", "query": {"base": t, "measures": [{"agg": "sum", "column": col, "as": "rev"}], "group_by": [{"column": f"{t}.sale_date", "grain": "month"}]}},
+        {"title": "Orders by month", "type": "bar", "query": {"base": t, "measures": [{"agg": "count", "as": "n"}], "group_by": [{"column": f"{t}.sale_date", "grain": "month"}]}},
+    ]
+    result = _run(data, _plan(kpis[:4], charts))
+    assert [k.get("currency") for k in result["kpis"]] == ["EUR"] * 4
+    assert result["kpis"][0]["format"] == "currency"
+    assert [c.get("currency") for c in result["charts"]] == ["EUR", None]
+    assert [k.get("currency") for k in _run(data, _plan(kpis[4:]))["kpis"]] == [None] * 5
+
+
+def test_mixed_or_name_only_currency_has_no_code(tmp_path, retail):
+    data = _money(tmp_path, ["$10", "€7", "$3"])
+    t = data.profile.tables[0].name
+    result = _run(data, _plan([_measure_kpi(t, {"agg": "sum", "column": f"{t}.amount", "as": "v"})]))
+    assert result["kpis"][0]["format"] == "currency" and "currency" not in result["kpis"][0]
+    plan, _ = validate_plan(GOOD_PLAN, retail.profile)  # numbers in Excel cells: no symbol
+    with retail.connect() as con:
+        result = execute_dashboard(con, retail.profile, plan)
+    assert result["kpis"][0]["format"] == "currency" and "currency" not in result["kpis"][0]

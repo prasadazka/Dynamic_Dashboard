@@ -6,6 +6,7 @@ from typing import Optional
 
 import pandas as pd
 
+from .convert import currency_code
 from .ingest import RawTable
 from .links import detect_links
 from .models import ColumnProfile, DatasetProfile, TableProfile
@@ -127,12 +128,14 @@ def profile_column(name: str, label: str, s: pd.Series, value_hint: Optional[str
         counts = present.astype(str).value_counts().head(10)
         top_values = [{"value": k, "count": int(v)} for k, v in counts.items()]
     samples = [str(_scalar(v))[:60] for v in present.drop_duplicates().head(5)]
+    hint = _hint(role, toks, value_hint, lo, hi)
     return ColumnProfile(
         name=name,
         label=label,
         dtype=dtype,
         role=role,
-        hint=_hint(role, toks, value_hint, lo, hi),
+        hint=hint,
+        currency=currency_code(value_hint) if hint == "currency" else None,
         null_pct=round(100 * (1 - len(present) / rows), 1) if rows else 0.0,
         distinct=distinct,
         min=lo,

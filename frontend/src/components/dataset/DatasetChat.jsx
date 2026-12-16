@@ -3,7 +3,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { FiX, FiSend, FiZap, FiTrash2, FiMaximize2, FiMinimize2, FiCode, FiRefreshCw } from 'react-icons/fi'
 import { askQuestion } from '../../api/datasets'
-import { ChartBody, DataTable } from './ChartCard'
+import { ChartBody, DataTable, TruncatedNote } from './ChartCard'
 
 const STARTERS = ['Give me an overview of this data', 'What are the biggest categories?', 'How has it changed over time?']
 const HISTORY_TURNS = 6
@@ -62,11 +62,13 @@ const Answer = ({ turn, accent, onAsk }) => {
         <div className="mt-2">
           <p className="text-xs font-medium text-gray-600 mb-1">{result.chart.title}</p>
           <ChartBody chart={{ ...result.chart, pivoted: false }} accent={accent} height={200} />
+          {result.chart.truncated && result.chart.rows?.length > 0 && <TruncatedNote count={result.chart.rows.length} />}
         </div>
       )}
       {result.table && (
         <div className="mt-2">
           <DataTable columns={result.table.columns} rows={result.table.rows} />
+          {result.table.truncated && result.table.rows?.length > 0 && <TruncatedNote count={result.table.rows.length} />}
         </div>
       )}
       {result.sql?.length > 0 && (

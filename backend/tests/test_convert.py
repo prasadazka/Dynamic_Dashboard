@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from backend.datasets.convert import coerce_series, parse_number
+from backend.datasets.convert import coerce_series, currency_code, parse_number
 
 
 @pytest.mark.parametrize(
@@ -187,3 +187,25 @@ def test_slow_mixed_date_parsing_only_for_rows_the_inferred_format_misses(monkey
     calls.clear()
     s, _ = coerce_series(pd.Series(["Jan 05 2024"] * 180 + ["2024-01-06"] * 20))
     assert s.notna().all() and calls == [(None, 200), ("mixed", 20)]
+
+
+@pytest.mark.parametrize("values, code", [
+    (["$1,250.00", "$80", "-$3.50", None], "USD"),
+    (["€12.50", "€8", "(€3)"], "EUR"),
+    (["£5", "£7.25", "12"], "GBP"),  # a plain number beside one symbol keeps the code
+    (["₹1,00,000", "₹250"], "INR"),
+    (["¥1200", "¥80"], "JPY"),
+    (["12.50 €", "8 €"], "EUR"),  # symbol after the number
+    (["$10", "€5", "$7"], None),  # mixed symbols: no code
+])
+def test_currency_hint_carries_the_iso_code(values, code):
+    _, hint = coerce_series(pd.Series(values))
+    assert hint == "currency" and isinstance(hint, str)
+    assert currency_code(hint) == code
+
+
+def test_no_currency_code_without_a_currency_hint():
+    assert currency_code(coerce_series(pd.Series(["12%", "7%"]))[1]) is None
+    assert currency_code(coerce_series(pd.Series(["1", "2"]))[1]) is None
+    assert currency_code("currency") is None  # a bare hint (e.g. from a column name)
+    assert currency_code(None) is None
