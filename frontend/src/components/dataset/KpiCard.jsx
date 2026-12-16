@@ -27,7 +27,7 @@ const KpiCard = ({ kpi, currency = null, filterNote = null }) => {
       {change !== null && change !== undefined && (
         <p className="mt-1 flex items-center gap-1 text-xs text-gray-600">
           <TrendIcon className="w-3.5 h-3.5" aria-hidden="true" />
-          <span className="font-semibold tabular-nums">{points !== null ? formatPoints(points) : formatChange(change)}</span>
+          <span className="font-semibold tabular-nums whitespace-nowrap">{points !== null ? formatPoints(points) : formatChange(change)}</span>
           <span className="text-gray-400 truncate">
             {period(trend.period)} vs {period(trend.previous_period)}
           </span>
