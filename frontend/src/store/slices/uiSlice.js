@@ -2,10 +2,10 @@ import { createSlice } from '@reduxjs/toolkit'
 
 const initialState = {
   sidebarOpen: true,
-  currentTab: 'dashboard',
   chatOpen: false,
-  darkMode: false,
-  notifications: [],
+  // The dataset currently on screen: drives the theme, the "Ask Data" button and the sidebar link.
+  datasetId: null,
+  domain: null,
 }
 
 const uiSlice = createSlice({
@@ -15,36 +15,24 @@ const uiSlice = createSlice({
     toggleSidebar: (state) => {
       state.sidebarOpen = !state.sidebarOpen
     },
-    setCurrentTab: (state, action) => {
-      state.currentTab = action.payload
-    },
     toggleChat: (state) => {
       state.chatOpen = !state.chatOpen
     },
-    toggleDarkMode: (state) => {
-      state.darkMode = !state.darkMode
+    setChatOpen: (state, action) => {
+      state.chatOpen = action.payload
     },
-    addNotification: (state, action) => {
-      state.notifications.push({
-        id: Date.now(),
-        ...action.payload,
-      })
+    setDataset: (state, action) => {
+      state.datasetId = action.payload.id
+      state.domain = action.payload.domain
     },
-    removeNotification: (state, action) => {
-      state.notifications = state.notifications.filter(
-        (notification) => notification.id !== action.payload
-      )
+    clearDataset: (state) => {
+      state.datasetId = null
+      state.domain = null
+      state.chatOpen = false
     },
   },
 })
 
-export const {
-  toggleSidebar,
-  setCurrentTab,
-  toggleChat,
-  toggleDarkMode,
-  addNotification,
-  removeNotification,
-} = uiSlice.actions
+export const { toggleSidebar, toggleChat, setChatOpen, setDataset, clearDataset } = uiSlice.actions
 
 export default uiSlice.reducer

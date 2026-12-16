@@ -1,25 +1,22 @@
-import { Routes, Route } from 'react-router-dom'
-import Dashboard from './pages/Dashboard'
+import { Routes, Route, Link } from 'react-router-dom'
 import Upload from './pages/Upload'
-import Analytics from './pages/Analytics'
+import DatasetPage from './pages/DatasetPage'
 import Layout from './components/layout/Layout'
-import { useEffect } from 'react'
+
+const NotFound = () => (
+  <div className="max-w-md mx-auto text-center py-20">
+    <h1 className="text-2xl font-bold text-gray-900 mb-2">Page not found</h1>
+    <Link to="/" className="text-primary-600 hover:underline">Upload a dataset</Link>
+  </div>
+)
 
 function App() {
-  useEffect(() => {
-    console.log('App component mounted')
-    // Debug the paths to components
-    console.log('Upload path:', Upload)
-    console.log('Dashboard path:', Dashboard)
-    console.log('Analytics path:', Analytics)
-  }, [])
-
   return (
     <Layout>
       <Routes>
         <Route path="/" element={<Upload />} />
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/analytics" element={<Analytics />} />
+        <Route path="/d/:id" element={<DatasetPage />} />
+        <Route path="*" element={<NotFound />} />
       </Routes>
     </Layout>
   )

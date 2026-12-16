@@ -5,8 +5,7 @@ import { getTheme, gradientCss } from '../../utils/domainTheme'
 
 const Header = ({ toggleSidebar, isSidebarOpen }) => {
   const dispatch = useDispatch()
-  const { chatOpen } = useSelector((state) => state.ui)
-  const { domain } = useSelector((state) => state.data)
+  const { chatOpen, domain, datasetId } = useSelector((state) => state.ui)
   const theme = getTheme(domain)
 
   return (
@@ -21,15 +20,12 @@ const Header = ({ toggleSidebar, isSidebarOpen }) => {
           >
             <FiMenu className="w-6 h-6" />
           </button>
-
-          <h2
-            className={`ml-4 text-xl font-semibold text-gray-800 hidden md:block truncate ${theme.fontTracking}`}
-          >
+          <h2 className={`ml-4 text-xl font-semibold text-gray-800 hidden md:block truncate ${theme.fontTracking}`}>
             Savant AI
           </h2>
         </div>
 
-        <div className="flex items-center gap-2 flex-shrink-0">
+        {datasetId && (
           <button
             className="px-4 py-2 rounded-xl flex items-center gap-2 text-sm font-semibold transition-all shadow-sm hover:shadow-md hover:scale-[1.02] active:scale-[0.98] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary-500"
             onClick={() => dispatch(toggleChat())}
@@ -42,7 +38,7 @@ const Header = ({ toggleSidebar, isSidebarOpen }) => {
             <FiMessageSquare className="w-4 h-4" />
             <span className="hidden sm:inline">Ask Data</span>
           </button>
-        </div>
+        )}
       </div>
     </header>
   )
