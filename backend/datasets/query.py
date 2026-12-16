@@ -269,7 +269,7 @@ def _filter_sql(f: Filter, joins: _Joins, params: list[Any]) -> str:
     return f"{ref} {f.op} {placeholder}"
 
 
-def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter] | tuple = ()) -> Compiled:
+def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter] | tuple = (), *, unlimited: bool = False) -> Compiled:
     """Compile q to SQL. extra_filters (dashboard filters) are skipped when not reachable from q.base."""
     if profile.table(q.base) is None:
         raise QueryError(f"Unknown table '{q.base}'.")
@@ -327,8 +327,9 @@ def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter]
         sql += f" ORDER BY {quote(date_groups[0])} ASC"
     elif groups:
         sql += f" ORDER BY {quote(measures[0])} DESC NULLS LAST"
-    limit = min(q.limit or MAX_LIMIT, MAX_LIMIT)
-    sql += f" LIMIT {int(limit)}"
+    if not unlimited:  # unlimited: the full result, for a caller that limits it in an outer query
+        limit = min(q.limit or MAX_LIMIT, MAX_LIMIT)
+        sql += f" LIMIT {int(limit)}"
     return Compiled(sql=sql, params=params, groups=groups, measures=measures, skipped_filters=skipped)
 
 

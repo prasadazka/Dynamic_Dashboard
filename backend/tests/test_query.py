@@ -272,3 +272,13 @@ def test_readonly_connection_settings_are_capped_and_locked(retail):
             "lock_configuration": "true",
         }
         assert other.execute("SELECT current_setting('memory_limit')").fetchone()[0] == "488.2 MiB"
+
+
+def test_unlimited_compiles_without_a_row_limit(retail):
+    q = Query(base="orders", measures=[{"agg": "count", "as": "n"}], group_by=[{"column": "orders.order_id"}], limit=5)
+    assert " LIMIT 5" in compile_query(q, retail.profile).sql
+    compiled = compile_query(q, retail.profile, unlimited=True)
+    assert "LIMIT" not in compiled.sql
+    with retail.connect() as con:
+        _, rows, _ = run_query(con, compiled.sql, compiled.params, max_rows=5000)
+    assert len(rows) == 300
