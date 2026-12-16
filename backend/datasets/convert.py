@@ -6,19 +6,42 @@ convert in a converted column become null.
 """
 from __future__ import annotations
 
+import math
 import re
+import warnings
+from datetime import datetime
 from typing import Optional
 
 import pandas as pd
+from pandas.tseries.api import guess_datetime_format
 
 THRESHOLD = 0.95
-NA_TOKENS = {"", "na", "n/a", "null", "none", "nan", "-", "--", "nat"}
+NA_TOKENS = {
+    "", "na", "n/a", "null", "none", "nan", "-", "--", "nat", "—", "–",
+    # Excel error values
+    "#n/a", "#div/0!", "#value!", "#ref!", "#name?", "#num!", "#null!",
+}
 _CURRENCY = "$€£₹¥"
 _BOOL_TRUE = {"true", "yes", "y"}
 _BOOL_FALSE = {"false", "no", "n"}
 _PLAIN_NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
-_LEADING_ZERO = re.compile(r"^0\d")
-_DATE_LIKE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}")
+# Commas only as western (1,234,567) or Indian (12,34,567) thousands grouping.
+_GROUPED_NUMBER = re.compile(r"[-+]?(\d{1,3}(,\d{3})+|\d{1,2}(,\d{2})*,\d{3})(\.\d*)?")
+# Codes, not numbers: leading-zero codes ('02134') and 16+ digit IDs (a float would lose digits).
+_CODE_LIKE = re.compile(r"0\d+|[-+]?\d{16,}")
+_DATE_LIKE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}(?!\d)"
+    r"|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}"
+    r"|(?<!\d)\d{1,2}-[A-Za-z]{3}-\d{2}(?!\d)"
+)
+_NUMERIC_DATE = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-]\d{4}(?!\d)")
+_EXTRA_DATE_FORMATS = ("%d-%b-%y",)  # formats pandas cannot infer by itself
+
+
+def _strip_parens(t: str) -> tuple[bool, str]:
+    if t.startswith("(") and t.endswith(")"):
+        return True, t[1:-1].strip()
+    return False, t
 
 
 def parse_number(text: str) -> tuple[Optional[float], Optional[str]]:
@@ -26,9 +49,7 @@ def parse_number(text: str) -> tuple[Optional[float], Optional[str]]:
     t = text.strip()
     if not t:
         return None, None
-    negative = t.startswith("(") and t.endswith(")")
-    if negative:
-        t = t[1:-1].strip()
+    negative, t = _strip_parens(t)
     hint = None
     if t[:1] in _CURRENCY:
         hint, t = "currency", t[1:].strip()
@@ -36,19 +57,29 @@ def parse_number(text: str) -> tuple[Optional[float], Optional[str]]:
         hint, t, negative = "currency", t[2:].strip(), True
     elif t[-1:] in _CURRENCY:
         hint, t = "currency", t[:-1].strip()
+    if not negative:  # accounting negative after the symbol: '$(300)'
+        negative, t = _strip_parens(t)
     multiplier = 1.0
     if t.endswith("%"):
         hint, t = "percent", t[:-1].strip()
+    elif t[-1:] in ("n", "N") and t[-2:].lower() in ("bn", "mn"):
+        multiplier, t = (1e9 if t[-2:].lower() == "bn" else 1e6), t[:-2]
     elif t[-1:] in ("k", "K"):
         multiplier, t = 1e3, t[:-1]
-    elif t[-1:] in ("m", "M"):
+    elif t[-1:] == "M" or (t[-1:] == "m" and hint == "currency"):  # bare 'm' may be metres
         multiplier, t = 1e6, t[:-1]
     elif t[-1:] in ("b", "B"):
         multiplier, t = 1e9, t[:-1]
-    t = t.replace(",", "").replace(" ", "")
-    if not _PLAIN_NUMBER.fullmatch(t):
+    t = t.replace(" ", "")
+    if "," in t:
+        if not _GROUPED_NUMBER.fullmatch(t):
+            return None, None
+        t = t.replace(",", "")
+    elif not _PLAIN_NUMBER.fullmatch(t):
         return None, None
     value = float(t) * multiplier
+    if not math.isfinite(value):
+        return None, None
     return (-value if negative else value), hint
 
 
@@ -74,6 +105,11 @@ def coerce_series(series: pd.Series) -> tuple[pd.Series, Optional[str]]:
     """Return (typed series, value hint). Hint is 'currency' or 'percent' when most values carry it."""
     if pd.api.types.is_bool_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
         return series, None
+    if pd.api.types.is_integer_dtype(series):
+        try:
+            return series.astype("Int64"), None
+        except (OverflowError, TypeError, ValueError):  # uint64 beyond int64
+            return series, None
     if pd.api.types.is_numeric_dtype(series):
         return _maybe_integer(series.astype(float)), None
 
@@ -94,12 +130,12 @@ def coerce_series(series: pd.Series) -> tuple[pd.Series, Optional[str]]:
 
         return pd.Series([to_bool(v) for v in text], index=text.index, dtype="boolean"), None
 
-    # Numbers (but not codes with leading zeros like '00123')
-    if present.str.match(_LEADING_ZERO).mean() <= 0.10:
-        parsed = present.map(parse_number)
-        values = parsed.map(lambda p: p[0])
-        ok = values.notna()
-        if ok.sum() / n >= THRESHOLD:
+    # Numbers (but not codes with leading zeros like '02134', nor long IDs)
+    if not present.str.fullmatch(_CODE_LIKE).any():
+        parsed = _parse_numbers(present)
+        if parsed is not None:
+            values = parsed.map(lambda p: p[0])
+            ok = values.notna()
             hints = parsed[ok].map(lambda p: p[1])
             hint = None
             for candidate in ("currency", "percent"):
@@ -111,11 +147,78 @@ def coerce_series(series: pd.Series) -> tuple[pd.Series, Optional[str]]:
 
     # Dates
     if present.str.contains(_DATE_LIKE).mean() >= THRESHOLD:
-        dates = pd.to_datetime(present, errors="coerce", format="mixed")
-        if dates.notna().sum() / n >= THRESHOLD:
+        dates = _parse_dates(present)
+        if dates is not None and dates.notna().sum() / n >= THRESHOLD:
             return dates.reindex(text.index), None
 
     return text, None
+
+
+def _parse_numbers(present: pd.Series) -> Optional[pd.Series]:
+    """parse_number over all values, or None when fewer than THRESHOLD parse.
+
+    Stops at the first failure past the limit, so text and date columns are rejected fast.
+    """
+    n = len(present)
+    out, fails = [], 0
+    for v in present:
+        p = parse_number(v)
+        if p[0] is None:
+            fails += 1
+            if (n - fails) / n < THRESHOLD:
+                return None
+        out.append(p)
+    return pd.Series(out, index=present.index, dtype=object)
+
+
+def _day_first(values) -> bool:
+    """True when the a/b/yyyy values only make sense as day/month."""
+    first_big = second_big = False
+    for v in values:
+        m = _NUMERIC_DATE.match(v)
+        if m:
+            first_big = first_big or int(m[1]) > 12
+            second_big = second_big or int(m[2]) > 12
+    return first_big and not second_big
+
+
+def _parse_dates(present: pd.Series) -> Optional[pd.Series]:
+    """Parse to tz-naive datetimes (tz-aware values become UTC). None if parsing fails."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if not _day_first(present.unique()):
+                return _to_naive(present, dayfirst=False)
+            numeric = present.str.match(_NUMERIC_DATE).to_numpy(dtype=bool)
+            # dayfirst=True misreads ISO dates as year-day-month, so apply it only to a/b/yyyy values.
+            dates = pd.Series(pd.NaT, index=present.index, dtype="datetime64[us]")
+            dates[numeric] = _to_naive(present[numeric], dayfirst=True).to_numpy()
+            if not numeric.all():
+                dates[~numeric] = _to_naive(present[~numeric], dayfirst=False).to_numpy()
+            return dates
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _to_naive(values: pd.Series, dayfirst: bool) -> pd.Series:
+    # One inferred format is fast; slow per-value 'mixed' parsing only for the rows it misses.
+    first = values.iloc[0]
+    fmt = None
+    if guess_datetime_format(first, dayfirst=dayfirst) is None:
+        for candidate in _EXTRA_DATE_FORMATS:
+            try:
+                datetime.strptime(first, candidate)
+                fmt = candidate
+                break
+            except ValueError:
+                pass
+    dates = pd.to_datetime(values, errors="coerce", dayfirst=dayfirst, utc=True, format=fmt)
+    failed = dates.isna()
+    if failed.mean() > 1 - THRESHOLD:
+        retry = pd.to_datetime(values[failed], errors="coerce", dayfirst=dayfirst, utc=True, format="mixed")
+        dates = dates.copy()
+        dates[failed.to_numpy()] = retry.to_numpy()
+    return dates.dt.tz_convert(None)
 
 
 def _maybe_integer(numbers: pd.Series) -> pd.Series:
