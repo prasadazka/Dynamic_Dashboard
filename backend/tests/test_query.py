@@ -154,3 +154,121 @@ def test_json_safe():
     assert json_safe(decimal.Decimal("1.5")) == 1.5
     assert json_safe(dt.datetime(2024, 1, 1)) == "2024-01-01"
     assert json_safe(dt.datetime(2024, 1, 1, 9, 30)) == "2024-01-01T09:30:00"
+
+
+# --- review fixes: filter values, sorting, limits, describe, read-only settings ---
+
+EVENTS_CSV = (
+    b"event_id,happened_at,active,qty\n"
+    b"E1,2024-03-01 09:00:00,true,1\n"
+    b"E2,2024-03-15 12:00:00,false,2\n"
+    b"E3,2024-03-31 10:00:00,true,3\n"
+    b"E4,2024-04-01 00:00:00,false,4\n"
+)
+
+
+@pytest.fixture
+def events(tmp_path):
+    from backend.tests.conftest import Loaded
+
+    return Loaded([("events.csv", EVENTS_CSV)], tmp_path)
+
+
+def _count(loaded, base, *filters):
+    _, rows = run(loaded, q(base=base, measures=[{"agg": "count", "as": "n"}], filters=list(filters)))
+    return rows[0]["n"]
+
+
+@pytest.mark.parametrize("op, value", [("<", "1.5"), ("=", "1.5"), (">=", "2.5"), ("!=", "3.0"), ("<=", 2)])
+def test_integer_filter_keeps_fractional_values(retail, op, value):
+    qty = retail.frames["orders"]["quantity"]
+    expected = int({"<": qty < 1.5, "=": qty == 1.5, ">=": qty >= 2.5, "!=": qty != 3, "<=": qty <= 2}[op].sum())
+    assert _count(retail, "orders", {"column": "orders.quantity", "op": op, "value": [value]}) == expected
+
+
+@pytest.mark.parametrize(
+    "column, value, message",
+    [
+        ("orders.quantity", "inf", "not a finite number"),
+        ("orders.quantity", "1e400", "not a finite number"),
+        ("orders.total_amount", "nan", "not a finite number"),
+        ("orders.order_date", "last month", "not a date"),
+        ("orders.order_date", "now", "not a date"),
+        ("orders.order_date", "", "not a date"),
+        ("events.active", "maybe", "true or false"),
+    ],
+)
+def test_bad_filter_values_rejected_at_compile_time(retail, events, column, value, message):
+    loaded = events if column.startswith("events.") else retail
+    flt = {"column": column, "op": "=", "value": [value]}
+    base = column.split(".")[0]
+    with pytest.raises(QueryError, match=message):
+        compile_query(q(base=base, measures=[{"agg": "count"}], filters=[flt]), loaded.profile)
+    # as a dashboard filter it is skipped, not fatal
+    extra = Filter.model_validate(flt)
+    compiled, rows = run(loaded, q(base=base, measures=[{"agg": "count", "as": "n"}]), [extra])
+    assert compiled.skipped_filters == [extra]
+    assert rows[0]["n"] == len(loaded.frames[base])
+
+
+@pytest.mark.parametrize("value, expected", [("true", 2), ("No", 2), ("1", 2), ("f", 2)])
+def test_boolean_filter_values(events, value, expected):
+    assert _count(events, "events", {"column": "events.active", "op": "=", "value": [value]}) == expected
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (["2024-03-01", "2024-03-31"], 3),  # whole last day, including 10:00
+        (["2024-03-01", "2024-03-31 09:00"], 2),  # an explicit time is exact
+        (["2024-03-15T12:00:00", "2024-04-01"], 3),
+    ],
+)
+def test_date_between_includes_whole_last_day(events, values, expected):
+    assert _count(events, "events", {"column": "events.happened_at", "op": "between", "value": values}) == expected
+
+
+def test_sort_by_measure_original_name(retail):
+    query = q(
+        base="orders",
+        measures=[{"agg": "sum", "column": "orders.total_amount", "as": "Total Revenue"}],
+        group_by=[{"column": "customers.region"}],
+        sort={"by": "Total Revenue", "dir": "asc"},
+    )
+    compiled, rows = run(retail, query)
+    assert 'ORDER BY "Total_Revenue" ASC' in compiled.sql
+    assert rows[0]["Total_Revenue"] <= rows[-1]["Total_Revenue"]
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_limit_must_be_positive(limit):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        q(base="orders", measures=[{"agg": "count"}], limit=limit)
+
+
+def test_describe_ratio_without_parts(retail):
+    assert describe_query(q(base="orders", measures=[{"agg": "ratio", "as": "Margin"}]), retail.profile) == "Margin"
+    assert describe_query(q(base="orders", measures=[{"agg": "ratio"}]), retail.profile) == "Ratio"
+
+
+def test_readonly_connection_settings_are_capped_and_locked(retail):
+    with retail.connect() as con, retail.connect() as other:
+        for sql in ("SET threads=64", "SET memory_limit='50GB'", "SET lock_configuration=false", "SELECT 1; SET threads=8"):
+            with pytest.raises(duckdb.Error, match="locked"):
+                con.execute(sql)
+        settings = dict(other.execute(
+            "SELECT name, value FROM duckdb_settings() WHERE name IN "
+            "('threads', 'enable_external_access', 'autoload_known_extensions', 'autoinstall_known_extensions', "
+            "'max_temp_directory_size', 'lock_configuration')"
+        ).fetchall())
+        assert settings == {
+            "threads": "2",
+            "enable_external_access": "false",
+            "autoload_known_extensions": "false",
+            "autoinstall_known_extensions": "false",
+            "max_temp_directory_size": "0 bytes",
+            "lock_configuration": "true",
+        }
+        assert other.execute("SELECT current_setting('memory_limit')").fetchone()[0] == "488.2 MiB"

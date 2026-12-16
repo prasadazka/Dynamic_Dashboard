@@ -5,11 +5,14 @@ the query's base table, so totals are never inflated by duplicated rows.
 """
 from __future__ import annotations
 
+import datetime as dt
+import math
 import re
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
+import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
 from .db import quote
@@ -60,7 +63,7 @@ class Query(BaseModel):
     group_by: list[GroupBy] = []
     filters: list[Filter] = []
     sort: Optional[Sort] = None
-    limit: Optional[int] = None
+    limit: Optional[int] = Field(default=None, ge=1)
 
 
 @dataclass
@@ -186,18 +189,58 @@ def _measure_sql(m: Measure, joins: _Joins) -> str:
     return _simple_sql(m, joins)
 
 
+_TRUE = ("true", "1", "yes", "y", "t")
+_FALSE = ("false", "0", "no", "n", "f")
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _number(value: Any, col: ColumnProfile) -> float | int:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise QueryError(f"'{value}' is not a number, but '{col.label}' is numeric.") from None
+    if not math.isfinite(number):
+        raise QueryError(f"'{value}' is not a finite number.")
+    # Integer columns keep fractional values: quantity < 1.5 must not become < 1.
+    if col.dtype == "integer" and number.is_integer() and abs(number) < 2**63:
+        return int(number)
+    return number
+
+
+def _timestamp(value: Any, col: ColumnProfile) -> str:
+    """ISO date or timestamp -> 'YYYY-MM-DD HH:MM:SS' for CAST(? AS TIMESTAMP)."""
+    text = str(value).strip()
+    try:
+        if not re.match(r"\d{4}", text):  # pandas would also accept 'now', 'today', ...
+            raise ValueError(text)
+        ts = pd.Timestamp(text)
+    except (TypeError, ValueError, OverflowError):
+        ts = pd.NaT
+    if pd.isna(ts):
+        raise QueryError(f"'{value}' is not a date, but '{col.label}' is a date (use YYYY-MM-DD).")
+    if ts.tzinfo is not None:
+        ts = ts.tz_localize(None)
+    return ts.isoformat(sep=" ")
+
+
+def _date_only(value: Any) -> bool:
+    if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+        return True
+    return isinstance(value, str) and _ISO_DATE.fullmatch(value.strip()) is not None
+
+
 def _convert_value(value: Any, col: ColumnProfile) -> Any:
     if value is None:
         raise QueryError(f"Filter on '{col.label}' has an empty value.")
-    try:
-        if col.dtype == "number":
-            return float(value)
-        if col.dtype == "integer":
-            return int(float(value))
-    except (TypeError, ValueError):
-        raise QueryError(f"'{value}' is not a number, but '{col.label}' is numeric.") from None
+    if col.dtype in ("number", "integer"):
+        return _number(value, col)
+    if col.dtype == "date":
+        return _timestamp(value, col)
     if col.dtype == "boolean":
-        return str(value).strip().lower() in ("true", "1", "yes", "y")
+        word = str(value).strip().lower()
+        if word in _TRUE or word in _FALSE:
+            return word in _TRUE
+        raise QueryError(f"'{value}' is not true or false, but '{col.label}' is a yes/no column.")
     return str(value)
 
 
@@ -214,6 +257,10 @@ def _filter_sql(f: Filter, joins: _Joins, params: list[Any]) -> str:
     if f.op == "between":
         if len(values) != 2:
             raise QueryError("'between' needs exactly two values.")
+        if col.dtype == "date" and _date_only(f.value[1]):
+            # A date-only upper bound covers that whole day, even when the column holds times.
+            params.extend(values)
+            return f"{ref} >= {placeholder} AND {ref} < {placeholder} + INTERVAL 1 DAY"
         params.extend(values)
         return f"{ref} BETWEEN {placeholder} AND {placeholder}"
     if len(values) != 1:
@@ -254,6 +301,8 @@ def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter]
         name = _unique(_safe_alias(m.as_ or default_measure_name(m)), groups + measures)
         select.append(f"{expr} AS {quote(name)}")
         measures.append(name)
+        if m.as_:
+            sort_aliases.setdefault(m.as_, name)  # 'Total Revenue' -> 'Total_Revenue'
 
     params: list[Any] = []
     where = [_filter_sql(f, joins, params) for f in q.filters]
@@ -313,6 +362,8 @@ def describe_query(q: Query, profile: DatasetProfile) -> str:
     for m in q.measures:
         if m.agg == "ratio" and m.numerator and m.denominator:
             parts.append(f"{_describe_simple(m.numerator, profile, q.base)} ÷ {_describe_simple(m.denominator, profile, q.base)}")
+        elif m.agg == "ratio":
+            parts.append(m.as_ or "Ratio")
         else:
             parts.append(_describe_simple(m, profile, q.base))
     text = " and ".join(parts)

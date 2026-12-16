@@ -33,10 +33,27 @@ def build_database(path: Path, tables: list[RawTable]) -> None:
         con.close()
 
 
+READONLY_MEMORY_LIMIT = "512MB"
+READONLY_THREADS = 2
+
+# Connections to the same file share one DuckDB instance, so these settings are
+# shared too. lock_configuration comes last: once it is set, SET/RESET/PRAGMA of
+# any option fails, so a query can't raise its own limits or re-enable access.
+READONLY_CONFIG: dict[str, Any] = {
+    "enable_external_access": False,
+    "autoload_known_extensions": False,
+    "autoinstall_known_extensions": False,
+    "memory_limit": READONLY_MEMORY_LIMIT,
+    "threads": READONLY_THREADS,
+    "max_temp_directory_size": "0B",  # no spilling to disk
+    "lock_configuration": True,
+}
+
+
 @contextmanager
 def open_readonly(path: Path) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Read-only connection that can't touch files or the network."""
-    con = duckdb.connect(str(path), read_only=True, config={"enable_external_access": False})
+    """Read-only connection that can't touch files or the network, with capped, locked resources."""
+    con = duckdb.connect(str(path), read_only=True, config=dict(READONLY_CONFIG))
     try:
         yield con
     finally:
