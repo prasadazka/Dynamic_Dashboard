@@ -23,8 +23,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/requirements-prod.txt ./backend/requirements-prod.txt
-RUN pip install -r backend/requirements-prod.txt
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install -r backend/requirements.txt
 
 COPY backend/ ./backend/
 COPY --from=frontend-build /app/dist ./frontend_dist/

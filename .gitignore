@@ -47,3 +47,6 @@ Thumbs.db
 
 # Superpowers brainstorming mockups
 .superpowers/
+
+# Datasets stored locally in development (GCS_BUCKET empty)
+backend/local_data/
