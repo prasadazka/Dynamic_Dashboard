@@ -6,7 +6,7 @@
 
 **Architecture:** An upload is ingested into DuckDB (one table per sheet), profiled by rules (column roles, hints, links between tables), and planned by Gemini on Vertex AI, which sees the profile but never the rows. The plan is a list of structured queries that the backend validates, compiles to SQL and runs; a rule-based plan fills any gaps. Chat is a Gemini tool loop over a read-only `run_sql` tool. Datasets live in Cloud Storage and open by link at `/d/{id}`.
 
-**Tech Stack:** Python 3.11, FastAPI 0.168, DuckDB 2.0, pandas 3.1, sqlglot 30.40, openpyxl, google-genai 3.10 (Vertex AI), google-cloud-storage; React 18, Vite 5, Redux Toolkit, Recharts 2, Tailwind 3.
+**Tech Stack:** Python 3.11, FastAPI 0.168, DuckDB 2.0, pandas 3.1, sqlglot 30.40, openpyxl, google-genai 3.10 (Gemini on Vertex AI: `gemini-4-argon`, falling back to `gemini-3.8-flash`, location `global`), google-cloud-storage; React 18, Vite 5, Redux Toolkit, Recharts 2, Tailwind 3.
 
 **Spec:** `docs/superpowers/specs/2026-12-16-dynamic-dashboard-design.md`
 
@@ -16,7 +16,7 @@
 
 - Work on branch `dynamic-datasets`. **Never push to `main`:** every push to `main` deploys to production (`.github/workflows/deploy.yml`). Merging needs the owner's approval (Task 17).
 - Never commit `.env` files or the service-account JSON in the repo root (`dynamicai-*.json`; already gitignored).
-- Every code block in this plan was run before the plan was written: the backend suite passes (147 tests), the frontend builds, and the pages were checked in a browser. Copy blocks exactly. If something fails, find the cause rather than editing tests to pass.
+- Every code block in this plan was run before the plan was written: the backend suite passes (152 tests), the frontend builds, and the pages were checked in a browser. Copy blocks exactly. If something fails, find the cause rather than editing tests to pass. The real-Gemini results (model choice, chat eval scores) are from 2026-12-16 and are recorded in Task 16.
 - Commands are for Git Bash on Windows (`.venv/Scripts/python`). On macOS or Linux use `.venv/bin/python`.
 - pandas 3 note: text columns have dtype `str`, so code checks `pd.api.types.is_string_dtype`, not `dtype == object`.
 
@@ -27,6 +27,9 @@
 3. **Cache size:** the per-instance dataset cache is capped by `CACHE_MAX_MB` (default 512), not 1 GB. Cloud Run's `/tmp` is in memory, and the instance has 2 GiB.
 4. **Fallback plan:** the "over time" chart picks its grain from the date span and density (36 periods at most, 3+ rows each). KPI trends are added only for dense, transaction-like dates (10+ rows per period), so that e.g. one hire date per employee doesn't produce "0% May vs Apr".
 5. **Upload route:** the upload page stays at `/` (where it is today), not `/upload`. Dashboards are at `/d/{id}` as specified.
+6. **Models:** `GEMINI_MODELS` is an ordered list (default `gemini-4-argon,gemini-3.8-flash`) instead of one `GEMINI_MODEL`, and `VERTEX_LOCATION` defaults to `global`. Gemini 3.x and 4 models return 404 in `us-central1`. A model that returns 403 or 404 is skipped for the rest of the process. This was added after `gemini-4-neon` worked for a few calls and then returned 403 ("requires an eligible paid billing account").
+7. **Ratios in the plan schema:** Gemini kept dropping the nested `denominator` object, so the plan schema gives Gemini flat fields (`numerator_agg`, `numerator_column`, `denominator_agg`, `denominator_column`). `validate_plan` nests them. A KPI that comes back with two measures `[A, B]` is read as A ÷ B. Ratio results formatted as `percent` are multiplied by 100 (0.04 → 4%). Tried and rejected: an `anyOf` measure schema, which produced garbage column names.
+8. **Sorting:** `sort.by` may name a group-by column (`orders.order_date`); the compiler maps it to the output name (`order_date_month`). Gemini does this often.
 
 ## File structure
 
@@ -1445,6 +1448,19 @@ def test_sort_and_limit(retail):
     assert rows[0]["revenue"] >= rows[1]["revenue"] >= rows[2]["revenue"]
 
 
+def test_sort_by_group_column_reference(retail):
+    # Gemini often sorts a time series by the source column rather than the output name.
+    for by in ("orders.order_date", "order_date"):
+        query = q(
+            base="orders",
+            measures=[{"agg": "sum", "column": "orders.total_amount", "as": "revenue"}],
+            group_by=[{"column": "orders.order_date", "grain": "month"}],
+            sort={"by": by, "dir": "asc"},
+        )
+        compiled = compile_query(query, retail.profile)
+        assert compiled.sql.endswith('ORDER BY "order_date_month" ASC NULLS LAST LIMIT 1000')
+
+
 def test_unreachable_extra_filter_is_skipped(retail):
     # customers can't reach orders (links only go orders -> customers)
     query = q(base="customers", measures=[{"agg": "count", "as": "n"}])
@@ -1831,6 +1847,7 @@ def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter]
     select: list[str] = []
     groups: list[str] = []
     date_groups: list[str] = []
+    sort_aliases: dict[str, str] = {}  # "table.column" or "column" -> output name, for sort.by
     for g in q.group_by:
         alias, col = joins.resolve(g.column)
         expr = f"{alias}.{quote(col.name)}"
@@ -1843,6 +1860,8 @@ def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter]
         name = _unique(name, groups)
         select.append(f"{expr} AS {quote(name)}")
         groups.append(name)
+        sort_aliases.setdefault(g.column, name)
+        sort_aliases.setdefault(col.name, name)
         if col.dtype == "date":
             date_groups.append(name)
 
@@ -1868,9 +1887,10 @@ def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter]
     if groups:
         sql += " GROUP BY " + ", ".join(str(i + 1) for i in range(len(groups)))
     if q.sort:
-        if q.sort.by not in groups + measures:
+        by = q.sort.by if q.sort.by in groups + measures else sort_aliases.get(q.sort.by)
+        if by is None:
             raise QueryError(f"Can't sort by '{q.sort.by}'; choose one of {groups + measures}.")
-        sql += f" ORDER BY {quote(q.sort.by)} {q.sort.dir.upper()} NULLS LAST"
+        sql += f" ORDER BY {quote(by)} {q.sort.dir.upper()} NULLS LAST"
     elif date_groups:
         sql += f" ORDER BY {quote(date_groups[0])} ASC"
     elif groups:
@@ -1928,7 +1948,7 @@ def describe_query(q: Query, profile: DatasetProfile) -> str:
 - [ ] **Step 6: Run the tests and make sure they pass**
 
 Run: `.venv/Scripts/python -m pytest backend/tests/test_query.py -q`
-Expected: `19 passed`
+Expected: `20 passed`
 
 - [ ] **Step 7: Commit**
 
@@ -1974,7 +1994,7 @@ class FakeModels:
 def make(outcomes) -> GeminiLLM:
     gemini = GeminiLLM.__new__(GeminiLLM)  # skip __init__: no real client or credentials
     gemini._types = types
-    gemini.model = "test-model"
+    gemini.models = ["test-model"]
     gemini.client = type("Client", (), {"models": FakeModels(outcomes)})()
     return gemini
 
@@ -2051,6 +2071,20 @@ def test_retries_once_then_maps_errors():
     assert len(bad.client.models.calls) == 1  # client errors are not retried
     with pytest.raises(LLMError, match="unreachable"):
         make([TimeoutError(), TimeoutError()]).generate_json("s", "p", {})
+
+
+def test_falls_back_to_next_model_when_one_is_gated_or_missing():
+    gemini = make([api_error(403), text_response('{"a": 1}'), text_response('{"b": 2}')])
+    gemini.models = ["gemini-new", "gemini-stable"]
+    assert gemini.generate_json("s", "p", {}) == {"a": 1}
+    assert [c["model"] for c in gemini.client.models.calls] == ["gemini-new", "gemini-stable"]
+    assert gemini.generate_json("s", "p", {}) == {"b": 2}  # stays on the working model
+    assert gemini.client.models.calls[-1]["model"] == "gemini-stable"
+
+    last = make([api_error(404)])
+    last.models = ["only-model"]
+    with pytest.raises(LLMError, match="404"):
+        last.generate_json("s", "p", {})
 ```
 
 - [ ] **Step 2: Run it to make sure it fails**
@@ -2063,6 +2097,7 @@ Expected: FAIL: `ModuleNotFoundError: No module named 'backend.datasets.llm'`
 Notes for the reader:
 - Vertex AI only has roles `user` and `model`, so tool results are sent with role `user`.
 - The model's own turn (`ModelTurn.raw`) must be passed back unchanged on the next step: it carries thought signatures that Gemini requires.
+- `models` is an ordered list. On 403 (gated) or 404 (retired) the first model is dropped for the life of the process and the call is retried with the next. 429 and 5xx errors, network errors and timeouts are retried once on the same model.
 
 ```python
 """Gemini on Vertex AI. The rest of the code only uses generate_json() and chat_step()."""
@@ -2111,12 +2146,14 @@ class GeminiLLM:
     {"role": "tool", "responses": [(name, result_dict), ...]}
     """
 
-    def __init__(self, model: str, project: str, location: str, timeout_s: float = 60):
+    def __init__(self, models: list[str], project: str, location: str, timeout_s: float = 60):
+        """models: preferred first. A model that is gated (403) or missing (404) is dropped
+        for the life of the process and the next one is used."""
         from google import genai
         from google.genai import types
 
         self._types = types
-        self.model = model
+        self.models = list(models)
         self.client = genai.Client(
             vertexai=True, project=project, location=location, http_options=types.HttpOptions(timeout=int(timeout_s * 1000))
         )
@@ -2124,11 +2161,18 @@ class GeminiLLM:
     def _call(self, contents, config):
         from google.genai import errors
 
-        for attempt in (1, 2):
+        attempt = 1
+        while True:
             try:
-                return self.client.models.generate_content(model=self.model, contents=contents, config=config)
+                return self.client.models.generate_content(model=self.models[0], contents=contents, config=config)
             except errors.APIError as e:
+                if e.code in (403, 404) and len(self.models) > 1:
+                    log.warning("Gemini model %s unavailable (%s); switching to %s", self.models[0], e.code, self.models[1])
+                    self.models = self.models[1:]
+                    attempt = 1
+                    continue
                 if attempt == 1 and e.code in (429, 500, 502, 503, 504):
+                    attempt = 2
                     time.sleep(2)
                     continue
                 if e.code == 429:
@@ -2136,6 +2180,7 @@ class GeminiLLM:
                 raise LLMError(f"AI service error ({e.code}).") from e
             except Exception as e:  # network errors and timeouts
                 if attempt == 1:
+                    attempt = 2
                     time.sleep(2)
                     continue
                 raise LLMError(f"AI service unreachable ({type(e).__name__}).") from e
@@ -2182,11 +2227,11 @@ class GeminiLLM:
         raise ValueError(f"Unknown message role {m['role']!r}")
 
 
-def make_llm(model: str, project: str, location: str, enabled: bool = True) -> Optional[GeminiLLM]:
-    if not enabled:
+def make_llm(models: list[str], project: str, location: str, enabled: bool = True) -> Optional[GeminiLLM]:
+    if not enabled or not models:
         return None
     try:
-        return GeminiLLM(model=model, project=project, location=location)
+        return GeminiLLM(models=models, project=project, location=location)
     except Exception as e:  # missing credentials etc.: run without AI
         log.warning("Gemini disabled: %s", e)
         return None
@@ -2232,7 +2277,7 @@ def turn(*calls: tuple[str, dict]) -> ModelTurn:
 - [ ] **Step 5: Run the tests and make sure they pass**
 
 Run: `.venv/Scripts/python -m pytest backend/tests/test_llm.py -q`
-Expected: `4 passed`
+Expected: `5 passed`
 
 - [ ] **Step 6: Commit**
 
@@ -2391,6 +2436,57 @@ def test_fallback_grain_and_headline_measure(load, retail):
     assert all(k.trend is None for k in hr.kpis)  # sparse dates: no misleading trends
     monthly = fallback_plan(retail.profile)
     assert monthly.kpis[0].trend.grain == "month"
+
+
+def test_percent_ratios_are_shown_as_percentages(retail):
+    refunded_share = {"agg": "ratio", "numerator": {"agg": "sum", "column": "orders.quantity"}, "denominator": {"agg": "sum", "column": "orders.quantity"}, "as": "share"}
+    raw = {
+        "title": "t", "domain": "d", "summary": "", "filters": [],
+        "kpis": [
+            {"label": "Share", "format": "percent", "query": {"base": "orders", "measures": [refunded_share]}},
+            {"label": "Share raw", "format": "number", "query": {"base": "orders", "measures": [refunded_share]}},
+        ],
+        "charts": [{"title": "Share by region", "type": "bar", "format": "percent", "query": {"base": "orders", "measures": [refunded_share], "group_by": [{"column": "customers.region"}]}}],
+    }
+    plan, dropped = validate_plan(raw, retail.profile)
+    assert not dropped
+    with retail.connect() as con:
+        result = execute_dashboard(con, retail.profile, plan)
+    assert result["kpis"][0]["value"] == pytest.approx(100.0)  # 1.0 shown as 100%
+    assert result["kpis"][1]["value"] == pytest.approx(1.0)
+    assert all(r["share"] == pytest.approx(100.0) for r in result["charts"][0]["rows"])
+
+
+def test_flat_ratio_fields_from_gemini_are_accepted(retail):
+    flat = {"agg": "ratio", "numerator_agg": "sum", "numerator_column": "orders.total_amount", "denominator_agg": "count", "as": "avg_order"}
+    raw = {"title": "t", "domain": "d", "summary": "", "filters": [], "charts": [],
+           "kpis": [{"label": "Average order", "query": {"base": "orders", "measures": [flat]}}]}
+    plan, dropped = validate_plan(raw, retail.profile)
+    assert not dropped
+    m = plan.kpis[0].query.measures[0]
+    assert (m.numerator.agg, m.numerator.column, m.denominator.agg, m.denominator.column) == ("sum", "orders.total_amount", "count", None)
+    with retail.connect() as con:
+        value = execute_dashboard(con, retail.profile, plan)["kpis"][0]["value"]
+    assert value == pytest.approx(retail.frames["orders"]["total_amount"].mean())
+    ratio = PLAN_SCHEMA["properties"]["kpis"]["items"]["properties"]["query"]["properties"]["measures"]["items"]["properties"]
+    assert "numerator" not in ratio and {"numerator_agg", "numerator_column", "denominator_agg", "denominator_column"} <= set(ratio)
+
+
+def test_two_measure_kpi_becomes_a_ratio(retail):
+    raw = {"title": "t", "domain": "d", "summary": "", "filters": [], "charts": [], "kpis": [
+        {"label": "Revenue per unit", "query": {"base": "orders", "measures": [
+            {"agg": "sum", "column": "orders.total_amount", "as": "revenue"},
+            {"agg": "sum", "column": "orders.quantity", "as": "units"}]}},
+        {"label": "Half ratio", "query": {"base": "orders", "measures": [
+            {"agg": "ratio", "numerator_agg": "sum", "numerator_column": "orders.total_amount", "as": "r"},
+            {"agg": "sum", "column": "orders.quantity", "as": "units"}]}},
+    ]}
+    plan, dropped = validate_plan(raw, retail.profile)
+    assert not dropped
+    orders = retail.frames["orders"]
+    with retail.connect() as con:
+        values = [k["value"] for k in execute_dashboard(con, retail.profile, plan)["kpis"]]
+    assert values == pytest.approx([orders["total_amount"].sum() / orders["quantity"].sum()] * 2)
 ```
 
 - [ ] **Step 2: Run it to make sure it fails**
@@ -2445,18 +2541,50 @@ class DashboardPlan(BaseModel):
 
 # ---------- JSON schema given to Gemini (structured output) ----------
 _AGGS = ["sum", "avg", "count", "count_distinct", "min", "max"]
-_SIMPLE = {"type": "object", "properties": {"agg": {"type": "string", "enum": _AGGS}, "column": {"type": "string"}}, "required": ["agg"]}
+# Ratios are flat fields here: Gemini's constrained decoding kept dropping a nested
+# "denominator" object. _nest_ratios() turns them into Measure.numerator/denominator.
 _MEASURE = {
     "type": "object",
     "properties": {
         "agg": {"type": "string", "enum": _AGGS + ["ratio"]},
-        "column": {"type": "string", "description": "table.column; omit for count of rows"},
-        "numerator": _SIMPLE,
-        "denominator": _SIMPLE,
+        "column": {"type": "string", "description": "table.column; omit for count of rows; omit for ratio"},
+        "numerator_agg": {"type": "string", "enum": _AGGS, "description": "ratio only"},
+        "numerator_column": {"type": "string", "description": "ratio only: table.column; omit for count of rows"},
+        "denominator_agg": {"type": "string", "enum": _AGGS, "description": "ratio only"},
+        "denominator_column": {"type": "string", "description": "ratio only: table.column; omit for count of rows"},
         "as": {"type": "string", "description": "short snake_case output name"},
     },
     "required": ["agg", "as"],
 }
+
+
+def _nest_ratios(item: Any) -> Any:
+    """Copy of a KPI/chart item with flat ratio fields nested as numerator/denominator."""
+    if not isinstance(item, dict) or not isinstance(item.get("query"), dict):
+        return item
+    measures = []
+    for m in item["query"].get("measures") or []:
+        if isinstance(m, dict) and any(k.startswith(("numerator_", "denominator_")) for k in m):
+            m = dict(m)
+            for part in ("numerator", "denominator"):
+                agg, col = m.pop(f"{part}_agg", None), m.pop(f"{part}_column", None)
+                if agg or col:
+                    m[part] = {"agg": agg or "sum", "column": col}
+        measures.append(m)
+    return {**item, "query": {**item["query"], "measures": measures}}
+
+
+def _kpi_ratio(item: Any) -> Any:
+    """A KPI must have one measure, so Gemini's [A, B] (or [ratio missing its denominator, B]) means A / B."""
+    measures = item.get("query", {}).get("measures") if isinstance(item, dict) and isinstance(item.get("query"), dict) else None
+    if not isinstance(measures, list) or len(measures) != 2 or not all(isinstance(m, dict) for m in measures):
+        return item
+    first, second = measures
+    if second.get("agg") == "ratio" or (first.get("agg") == "ratio" and (first.get("denominator") or not first.get("numerator"))):
+        return item
+    numerator = first["numerator"] if first.get("agg") == "ratio" else {"agg": first.get("agg"), "column": first.get("column")}
+    ratio = {"agg": "ratio", "numerator": numerator, "denominator": {"agg": second.get("agg"), "column": second.get("column")}, "as": first.get("as") or "ratio"}
+    return {**item, "query": {**item["query"], "measures": [ratio]}}
 _GROUP = {
     "type": "object",
     "properties": {"column": {"type": "string"}, "grain": {"type": "string", "enum": ["day", "week", "month", "quarter", "year"]}},
@@ -2515,7 +2643,9 @@ Rules:
 - A query may use columns from another table only if that table is reachable from the query's base table by following the listed links in the from -> to direction.
 - KPI queries: exactly one measure and no group_by. Add "trend" (a date column of the base table, with a grain) only when the base table has a date column.
 - Charts: "line" needs a date column with a grain as its first group_by; "bar" and "pie" take one group_by; "stacked_bar" takes two group_by and one measure; "table" is for top-N lists (set sort and limit).
-- Use sum/avg only on numeric measure columns. Use count or count_distinct for ids. Use "ratio" for rates such as conversions / clicks.
+- Use sum/avg only on numeric measure columns. Use count or count_distinct for ids.
+- A rate or per-unit figure (conversion rate, defect rate, ROAS, cost per kg) is ONE measure with agg "ratio", never two measures. Example: {"agg": "ratio", "numerator_agg": "sum", "numerator_column": "production.defects", "denominator_agg": "sum", "denominator_column": "production.units_produced", "as": "defect_rate"}. Give rate ratios format "percent" (a ratio of 0.04 is shown as 4%); give per-unit ratios such as ROAS or cost per kg format "number" or "currency".
+- sort.by names a measure's "as" or a group_by column.
 - For percent and rating columns use avg, never sum.
 - 4-6 KPIs, 4-6 charts, and up to 4 filters (dimension or date columns, as "table.column").
 - domain: one or two words, such as "HR", "Logistics", "Healthcare".
@@ -2611,7 +2741,7 @@ def validate_plan(raw: dict, profile: DatasetProfile) -> tuple[DashboardPlan, li
     kpis: list[KpiSpec] = []
     for item in (raw.get("kpis") or [])[:MAX_KPIS]:
         try:
-            k = KpiSpec.model_validate(item)
+            k = KpiSpec.model_validate(_kpi_ratio(_nest_ratios(item)))
             _check_kpi(k, profile)
             kpis.append(k)
         except (ValidationError, QueryError) as e:
@@ -2619,7 +2749,7 @@ def validate_plan(raw: dict, profile: DatasetProfile) -> tuple[DashboardPlan, li
     charts: list[ChartSpec] = []
     for item in (raw.get("charts") or [])[:MAX_CHARTS]:
         try:
-            c = ChartSpec.model_validate(item)
+            c = ChartSpec.model_validate(_nest_ratios(item))
             _check_chart(c, profile)
             charts.append(c)
         except (ValidationError, QueryError) as e:
@@ -2855,6 +2985,15 @@ def infer_format(q: Query, profile: DatasetProfile) -> str:
     return {"currency": "currency", "percent": "percent"}.get(col.hint or "", "number")
 
 
+def _scale(q: Query, fmt: str) -> float:
+    """Ratios are fractions (0.04); shown as percent they must be 0-100 (4)."""
+    return 100.0 if fmt == "percent" and q.measures[0].agg == "ratio" else 1.0
+
+
+def _scaled(value: Any, factor: float) -> Any:
+    return value * factor if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+
+
 def _applied(filters, compiled) -> bool:
     return bool(filters) and len(compiled.skipped_filters) < len(filters)
 
@@ -2871,7 +3010,8 @@ def _kpi(con, profile: DatasetProfile, k: KpiSpec, filters: list[Filter]) -> dic
     try:
         compiled = compile_query(k.query, profile, filters)
         _, rows, _ = run_query(con, compiled.sql, compiled.params, max_rows=1)
-        out["value"] = rows[0][0] if rows else None
+        factor = _scale(k.query, out["format"])
+        out["value"] = _scaled(rows[0][0], factor) if rows else None
         out["filtered"] = _applied(filters, compiled)
         if k.trend:
             tq = k.query.model_copy(update={"group_by": [k.trend], "sort": None, "limit": None})
@@ -2881,7 +3021,7 @@ def _kpi(con, profile: DatasetProfile, k: KpiSpec, filters: list[Filter]) -> dic
             if len(points) >= 2:
                 (prev_period, prev), (period, latest) = points[-2][:2], points[-1][:2]
                 change = None if not prev else round((latest - prev) / abs(prev) * 100, 1)
-                out["trend"] = {"grain": k.trend.grain, "period": period, "latest": latest, "previous_period": prev_period, "previous": prev, "change_pct": change}
+                out["trend"] = {"grain": k.trend.grain, "period": period, "latest": _scaled(latest, factor), "previous_period": prev_period, "previous": _scaled(prev, factor), "change_pct": change}
     except (QueryError, QueryTimeout, duckdb.Error) as e:
         log.warning("KPI %r failed: %s", k.label, e)
         out["error"] = "Could not calculate this KPI."
@@ -2937,6 +3077,11 @@ def _chart(con, profile: DatasetProfile, c: ChartSpec, filters: list[Filter]) ->
         cols, rows, _ = run_query(con, compiled.sql, compiled.params, max_rows=1000)
         out["filtered"] = _applied(filters, compiled)
         records = [dict(zip(cols, r)) for r in rows]
+        factor = _scale(c.query, out["format"])
+        if factor != 1.0:
+            for r in records:
+                for m in compiled.measures:
+                    r[m] = _scaled(r[m], factor)
         groups, measures = compiled.groups, compiled.measures
         additive = c.query.measures[0].agg in _ADDITIVE
         if c.type == "table":
@@ -2984,7 +3129,7 @@ def filter_options(con, profile: DatasetProfile, plan: DashboardPlan) -> list[di
 - [ ] **Step 5: Run the tests and make sure they pass**
 
 Run: `.venv/Scripts/python -m pytest backend/tests/test_plan.py -q`
-Expected: `19 passed`
+Expected: `22 passed`
 
 - [ ] **Step 6: Commit**
 
@@ -4062,7 +4207,7 @@ class Settings:
     cache_dir: Path
     cache_max_mb: int  # Cloud Run's /tmp is in memory: keep this well under the instance memory
     ai_enabled: bool
-    gemini_model: str
+    gemini_models: list[str]  # preferred first; later ones are fallbacks
     gcp_project: str
     vertex_location: str
     max_upload_mb: int
@@ -4080,9 +4225,9 @@ class Settings:
             cache_dir=Path(os.environ.get("CACHE_DIR", Path(tempfile.gettempdir()) / "savant-cache")),
             cache_max_mb=_int("CACHE_MAX_MB", 512),
             ai_enabled=_bool("AI_ENABLED", True),
-            gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+            gemini_models=[m.strip() for m in os.environ.get("GEMINI_MODELS", "gemini-4-argon,gemini-3.8-flash").split(",") if m.strip()],
             gcp_project=os.environ.get("GOOGLE_CLOUD_PROJECT", "dynamicai-496506"),
-            vertex_location=os.environ.get("VERTEX_LOCATION", "us-central1"),
+            vertex_location=os.environ.get("VERTEX_LOCATION", "global"),  # newer Gemini models are served from "global" only
             max_upload_mb=_int("MAX_UPLOAD_MB", 30),
             max_sheets=_int("MAX_SHEETS", 30),
             max_rows=_int("MAX_ROWS", 500_000),
@@ -4246,7 +4391,7 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
     settings = settings or Settings.from_env()
     logging.basicConfig(level=getattr(logging, settings.log_level, logging.INFO))
     if llm is _MISSING:
-        llm = make_llm(settings.gemini_model, settings.gcp_project, settings.vertex_location, settings.ai_enabled)
+        llm = make_llm(settings.gemini_models, settings.gcp_project, settings.vertex_location, settings.ai_enabled)
     store = store or make_store(settings.gcs_bucket or None, settings.data_dir, settings.cache_dir, settings.cache_max_mb)
 
     app = FastAPI(title="Savant AI", description="Upload spreadsheets; get a dashboard and a chatbot for your data.", version="2.0.0")
@@ -4301,9 +4446,12 @@ CACHE_MAX_MB=512
 
 # Set AI_ENABLED=false to run without Gemini: rule-based dashboards, chat disabled.
 AI_ENABLED=true
-GEMINI_MODEL=gemini-2.5-flash
+# Preferred model first. A model that returns 403 (gated) or 404 (retired) is skipped
+# for the life of the process and the next one is used.
+GEMINI_MODELS=gemini-4-argon,gemini-3.8-flash
 GOOGLE_CLOUD_PROJECT=dynamicai-496506
-VERTEX_LOCATION=us-central1
+# Gemini 3.x/4 models are served from "global" only (us-central1 returns 404).
+VERTEX_LOCATION=global
 
 MAX_UPLOAD_MB=30
 MAX_SHEETS=30
@@ -4332,7 +4480,7 @@ Expected: `17 passed`
 - [ ] **Step 10: Run the whole suite**
 
 Run: `.venv/Scripts/python -m pytest -q`
-Expected: `147 passed`
+Expected: `152 passed`
 
 - [ ] **Step 11: Start the server by hand once**
 
@@ -6183,13 +6331,22 @@ Expected: `200` in under 15 s; the plan's author measured 7.8 s with AI off. The
 
 ### Task 16: GCP setup, Gemini smoke test and live chat eval
 
-**Ask the project owner before running Step 1.** It changes shared GCP resources: it enables an API, creates a bucket and grants IAM roles.
+**Ask the project owner before running Step 1.** It changes shared GCP resources: it creates a bucket and grants IAM roles.
 
 Facts checked on 2026-12-16:
-- Vertex AI (`aiplatform.googleapis.com`) is **not** enabled yet.
-- Bucket `dynamicai-496506-savant-datasets` does **not** exist.
-- `savant-ai` runs as `183254474663-compute@developer.gserviceaccount.com`.
+- The owner has enabled Vertex AI (`aiplatform.googleapis.com`).
+- Bucket `dynamicai-496506-savant-datasets` does **not** exist yet.
+- `savant-ai` runs as `183254474663-compute@developer.gserviceaccount.com`, which has `roles/editor`. That already covers Vertex AI and Cloud Storage; the grants in Step 1 only make the need explicit.
 - gcloud's active account is a different project's: pass `--account dynamicai@dynamicai-496506.iam.gserviceaccount.com --project dynamicai-496506` to every command (or switch with `gcloud config set account …`).
+
+Gemini results from 2026-12-16 (location `global`; every model returns 404 in `us-central1`):
+
+| Model | Chat eval (38 questions, 1 run) | Notes |
+|---|---|---|
+| `gemini-4-argon` | 38/38, 15.7 s average | Default |
+| `gemini-3.8-flash` | 37/38, ~18 s average | The miss was a Vertex 504 timeout; it passed 2/2 on rerun. Fallback |
+| `gemini-4-neon` | 0/38 | 403: "requires an eligible paid billing account" |
+| `gemini-2.5-flash` | — | 404 in this project |
 
 **Files:**
 - Create: `docs/bucket-lifecycle.json`
@@ -6205,7 +6362,7 @@ Facts checked on 2026-12-16:
 ```bash
 A="--account dynamicai@dynamicai-496506.iam.gserviceaccount.com --project dynamicai-496506"
 SA=183254474663-compute@developer.gserviceaccount.com
-gcloud services enable aiplatform.googleapis.com $A
+gcloud services list --enabled $A | grep aiplatform        # already enabled by the owner
 gcloud projects add-iam-policy-binding dynamicai-496506 --member="serviceAccount:$SA" --role="roles/aiplatform.user" \
   --account dynamicai@dynamicai-496506.iam.gserviceaccount.com --condition=None
 gcloud storage buckets create gs://dynamicai-496506-savant-datasets --location us-central1 --uniform-bucket-level-access $A
@@ -6223,16 +6380,24 @@ Expected: the last command prints a rule with `age: 30` and action `Delete`.
 gcloud auth application-default login     # opens a browser; use an account with access to dynamicai-496506
 .venv/Scripts/python -c "
 from backend.datasets.llm import GeminiLLM
-llm = GeminiLLM(model='gemini-2.5-flash', project='dynamicai-496506', location='us-central1')
-print(llm.generate_json('Reply in JSON.', 'Give {\"ok\": true}', {'type': 'object', 'properties': {'ok': {'type': 'boolean'}}, 'required': ['ok']}))
+for model in ['gemini-4-argon', 'gemini-3.8-flash']:
+    llm = GeminiLLM(models=[model], project='dynamicai-496506', location='global')
+    print(model, llm.generate_json('Reply in JSON.', 'Give {\"ok\": true}', {'type': 'object', 'properties': {'ok': {'type': 'boolean'}}, 'required': ['ok']}))
 "
 ```
 
-Expected: `{'ok': True}`.
+Expected: `gemini-4-argon {'ok': True}` and `gemini-3.8-flash {'ok': True}`.
 
-- If the model is not found (404) or retired, pick the current Gemini Flash model from the Vertex AI model list (https://cloud.google.com/vertex-ai/generative-ai/docs/models).
-- Use it here, in `backend/config.py` (`GEMINI_MODEL` default), in `backend/.env.example`, and in `deploy.yml` (Task 17).
-- Commit that change separately.
+If either fails, list the models this project can use and choose the newest Flash-class models that answer:
+
+```bash
+.venv/Scripts/python -c "
+from google import genai
+c = genai.Client(vertexai=True, project='dynamicai-496506', location='global')
+print(sorted(m.name.split('/')[-1] for m in c.models.list(config={'query_base': True, 'page_size': 200}) if 'gemini' in m.name))"
+```
+
+A listed model is not necessarily usable: `gemini-2.5-flash` is listed but returns 404. Try each candidate with the smoke test above. Then update the `GEMINI_MODELS` default in `backend/config.py`, `backend/.env.example` and `deploy.yml`, and commit that change separately.
 
 - [ ] **Step 3: Run the server with Gemini and a high question cap**
 
@@ -6241,6 +6406,8 @@ CHAT_PER_IP_LIMIT=1000 CHAT_GLOBAL_LIMIT=5000 .venv/Scripts/python -m uvicorn ba
 ```
 
 Then `curl -s localhost:8000/healthz` should show `"ai":true`. Upload two or three sample files in the browser (with `npm run dev` running) and check that the AI-planned dashboards have sensible titles, domains and charts.
+
+On 2026-12-16 `gemini-4-argon` produced the right domain for all 11 test datasets (HR, Logistics, Banking, Aviation…), with 4–6 KPIs, 4–6 charts and no calculation errors. A few "per unit" ratio KPIs were still malformed and replaced by rule-based ones; the server log shows them as `Dropped KPI …`. That is expected and not a failure.
 
 - [ ] **Step 4: Run the chat eval until it passes 3 runs in a row**
 
@@ -6273,10 +6440,11 @@ authenticates to Vertex AI (Gemini) and Cloud Storage.
 PROJECT=dynamicai-496506
 SA=183254474663-compute@developer.gserviceaccount.com   # Cloud Run runtime service account
 
-# Gemini on Vertex AI
+# Gemini on Vertex AI (enabled 2026-12-16). The runtime service account has roles/editor,
+# which already covers Vertex AI and Cloud Storage; the grants below make the need explicit.
 gcloud services enable aiplatform.googleapis.com --project $PROJECT
 gcloud projects add-iam-policy-binding $PROJECT \
-  --member="serviceAccount:$SA" --role="roles/aiplatform.user"
+  --member="serviceAccount:$SA" --role="roles/aiplatform.user" --condition=None
 
 # Dataset bucket, deleted after 30 days
 gcloud storage buckets create gs://dynamicai-496506-savant-datasets \
@@ -6289,8 +6457,17 @@ gcloud storage buckets add-iam-policy-binding gs://dynamicai-496506-savant-datas
 
 ## Settings
 
-Set in `deploy.yml` with `--set-env-vars`: `GCS_BUCKET`, `GEMINI_MODEL`,
-`VERTEX_LOCATION`, `GOOGLE_CLOUD_PROJECT`, `LOG_LEVEL`. Optional:
+Set in `deploy.yml` with `--set-env-vars`: `GCS_BUCKET`, `GEMINI_MODELS`,
+`VERTEX_LOCATION`, `GOOGLE_CLOUD_PROJECT`, `LOG_LEVEL`. The value uses gcloud's
+`^@^` delimiter syntax because `GEMINI_MODELS` contains a comma.
+
+Models: `gemini-4-argon` first, `gemini-3.8-flash` as fallback, location `global`
+(the newer models return 404 in `us-central1`). On 2026-12-16 the live chat eval
+scored 38/38 with `gemini-4-argon` and 37/38 with `gemini-3.8-flash` (one Vertex
+timeout). `gemini-4-neon` returned 403: it needs a billing tier this project lacks.
+To change models, edit `GEMINI_MODELS` in `deploy.yml` and re-run the chat eval.
+
+Optional:
 `CHAT_PER_IP_LIMIT` (default 30 questions per visitor per hour),
 `CHAT_GLOBAL_LIMIT` (400 per instance per hour), `MAX_UPLOAD_MB` (30; Cloud Run's
 request limit is 32 MB). See `backend/.env.example` for all settings.
@@ -6475,7 +6652,8 @@ docs/
 The changes:
 - 2 GiB of memory;
 - Gemini and bucket settings;
-- `--remove-secrets GROQ_API_KEY`, needed because `--set-env-vars` does not remove a secret-backed variable. Keep the secret itself in Secret Manager until the new version has run well for a week, so a rollback still works.
+- `--remove-secrets GROQ_API_KEY`, needed because `--set-env-vars` does not remove a secret-backed variable;
+- `--set-env-vars "^@^…"`: gcloud's alternate-delimiter syntax, because `GEMINI_MODELS` contains a comma. Keep the secret itself in Secret Manager until the new version has run well for a week, so a rollback still works.
 
 ```yaml
 name: Deploy to Cloud Run
@@ -6536,7 +6714,7 @@ jobs:
             --timeout 300 \
             --concurrency 40 \
             --max-instances 5 \
-            --set-env-vars "GCS_BUCKET=dynamicai-496506-savant-datasets,GEMINI_MODEL=gemini-2.5-flash,VERTEX_LOCATION=us-central1,GOOGLE_CLOUD_PROJECT=dynamicai-496506,LOG_LEVEL=INFO" \
+            --set-env-vars "^@^GCS_BUCKET=dynamicai-496506-savant-datasets@GEMINI_MODELS=gemini-4-argon,gemini-3.8-flash@VERTEX_LOCATION=global@GOOGLE_CLOUD_PROJECT=dynamicai-496506@LOG_LEVEL=INFO" \
             --remove-secrets "GROQ_API_KEY"
 
       - name: Show service URL
@@ -6562,7 +6740,7 @@ Expected: `{"status":"ok","version":"2.0.0","ai":false}`, then `200`, then JSON 
 - [ ] **Step 5: Final full check**
 
 ```bash
-.venv/Scripts/python -m pytest -q          # 147 passed
+.venv/Scripts/python -m pytest -q          # 152 passed
 cd frontend && npm run build && cd ..
 git status --short                          # clean
 ```
