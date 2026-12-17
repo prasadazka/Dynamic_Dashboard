@@ -23,7 +23,7 @@ const ChangeStat = ({ label, change, grain, measure }) => {
           {signedChange(measure, change.pct, points)} <span className="font-normal">{dir}</span>
         </span>
       </p>
-      <p className="text-[11px] text-gray-500 truncate" title={periodRange(change.from_period, change.to_period, grain)}>
+      <p className="text-[11px] text-gray-500 break-words">
         {periodRange(change.from_period, change.to_period, grain)}
       </p>
     </li>

@@ -59,7 +59,7 @@ const Preview = ({ datasetId, table }) => {
   const { columns = [], rows = [] } = state.data
   return (
     <>
-      <DataTable columns={columns} rows={rows} />
+      <DataTable columns={columns} rows={rows} nowrap />
       <p className="mt-1 text-[11px] text-gray-400">
         The first {rows.length.toLocaleString()} of {table.rows.toLocaleString()} rows.
       </p>
@@ -118,8 +118,8 @@ const TableProfile = ({ datasetId, table }) => {
           <tbody>
             {columns.map((c) => (
               <tr key={c.name} className="border-b border-gray-100 last:border-0 align-top">
-                <th scope="row" className="text-left font-medium text-gray-900 px-2 py-1.5">
-                  {c.label || prettyName(c.name)}
+                <th scope="row" className="text-left font-medium text-gray-900 px-2 py-1.5" title={c.label && c.label !== c.display ? `In the file: ${c.label}` : undefined}>
+                  {c.display || c.label || prettyName(c.name)}
                 </th>
                 <td className="px-2 py-1.5 text-gray-700">{c.dtype || '—'}</td>
                 <td className="px-2 py-1.5 text-gray-700">{c.role ? prettyName(c.role) : '—'}</td>
