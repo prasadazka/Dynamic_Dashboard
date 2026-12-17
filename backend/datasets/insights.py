@@ -224,6 +224,20 @@ def _date_column(profile: DatasetProfile, plan: DashboardPlan, base: TableProfil
     return None
 
 
+# Days between distinct dates of a regular series: daily (weekdays only: 1.4), weekly, monthly, quarterly, yearly.
+_SPACINGS = [(0.9, 1.5), (6, 8), (27, 33), (85, 95), (350, 380)]
+
+
+def _evenly_spaced(col: ColumnProfile) -> bool:
+    """One date per day/week/month/...: a time series of totals, unlike hire or admission dates."""
+    try:
+        span = (pd.Timestamp(col.max) - pd.Timestamp(col.min)).days + 1
+    except (TypeError, ValueError):
+        return False
+    gap = span / max(col.distinct, 1)
+    return any(lo <= gap <= hi for lo, hi in _SPACINGS)
+
+
 # ---------- running queries ----------
 class _CountingConnection:
     """Counts the statements run on a connection (including the execute helpers' own)."""
@@ -254,8 +268,14 @@ class _Ctx:
         self.dims = _dimensions(profile, self.base, filters)
         self.date = _date_column(profile, plan, self.base)
         self.grain: Optional[str] = None
+        self.entity_date = False
         if self.date:
-            self.grain = _grain_for(self.date[1], self.base.rows)[0] or "month"
+            grain, density = _grain_for(self.date[1], self.base.rows)
+            self.grain = grain or "month"
+            # A date on almost every row, a few rows per period (a hire date, an admission date): totals
+            # and averages by it describe cohorts, not change over time, so only the row count is trended.
+            col = self.date[1]
+            self.entity_date = col.distinct >= 0.9 * self.base.rows and density < 10 and not _evenly_spaced(col)
         self.gap_measures = _gap_measures(self)
         self.started = time.monotonic()
         self.overall: dict[str, Any] = {}
@@ -397,6 +417,8 @@ def _trends(ctx: _Ctx) -> list[dict[str, Any]]:
 
     out = []
     for km in ctx.measures:
+        if ctx.entity_date and km.measure.agg != "count":
+            continue
         values = [_num(r[km.name]) for r in rows]
         values = [None if v is None else v * km.factor for v in values]
         if sum(v is not None for v in values) < 2:
@@ -525,8 +547,8 @@ def _drivers(ctx: _Ctx, trends: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 elif r[1] == change["to_period"]:
                     slot[1] += v
             total = sum(b - a for a, b in per.values())
-            if len(per) < 2 or abs(total) < 1e-9:
-                continue
+            if len(per) < 2 or abs(total) < 1e-9 or (km.measure.agg == "count" and abs(total) < MIN_PERIOD_ROWS):
+                continue  # a change of a row or two is not worth explaining
             items = sorted(per.items(), key=lambda kv: -abs(kv[1][1] - kv[1][0]))
             items = [{"value": k, "from": _r(a, 6), "to": _r(b, 6), "change": _r(b - a, 6), "share": _r((b - a) / total)} for k, (a, b) in items]
             top_share = max(i["share"] for i in items)
@@ -753,13 +775,20 @@ def _in_period(period: str, grain: Optional[str]) -> str:
     return f"in the {text}" if grain == "week" else f"on {text}" if grain == "day" else f"in {text}"
 
 
-def _sentence(label: str) -> str:
-    text = human_label(label)
-    return text[:1].upper() + text[1:]
+def _the_period(period: str, grain: Optional[str]) -> str:
+    """'the week of 5 Jan 2026', 'Nov 2024': after from/to."""
+    return ("the " if grain == "week" else "") + fmt_period(period, grain)
 
 
 def _mid(label: str) -> str:
-    return human_label(label)
+    """A label inside a sentence: 'Total Amount' -> 'total amount'; the fallback row count
+    ('Hr Employee Data records') -> 'records'."""
+    return "records" if label.lower().endswith(" records") else human_label(label)
+
+
+def _sentence(label: str) -> str:
+    text = _mid(label)
+    return text[:1].upper() + text[1:]
 
 
 # ---------- facts ----------
@@ -791,11 +820,19 @@ def _change_words(km_fmt: str, km_cur: Optional[str], a: float, b: float, pct: f
 
 def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
     facts: list[Fact] = []
+    seen: set[tuple] = set()
 
-    def add(kind: str, score: float, headline: str, detail: str, sentiment: str = "neutral") -> None:
+    def add(kind: str, score: float, headline: str, detail: str, sentiment: str = "neutral", key: Any = None) -> None:
+        """key: what the fact says, without names. Two dimensions that split the rows the same way
+        (workcenter and machine) give the same numbers: the fact is told once."""
+        if key is not None:
+            if (kind, key) in seen:
+                return
+            seen.add((kind, key))
         facts.append(Fact(f"f{len(facts) + 1}", kind, SECTIONS[kind], round(score, 4), headline, detail, sentiment))
 
     by_label = {km.label: km for km in ctx.measures}
+    reliable: set[str] = set()  # measures whose last change compares periods with enough rows
     top_driver = {}
     for d in result["drivers"]:
         top_driver.setdefault(d["measure"]["label"], d)
@@ -807,20 +844,22 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         index = {p["period"]: i for i, p in enumerate(t["points"])}
         c = t["change"]
         if c and c["pct"] and all(counts[index[p]] >= MIN_PERIOD_ROWS for p in (c["from_period"], c["to_period"])):
+            reliable.add(km.label)
             word = "rose" if c["to"] > c["from"] else "fell"
             detail = f"{_sentence(km.label)} went from {fmt_value(c['from'], fmt, cur)} {_in_period(c['from_period'], grain)} to {fmt_value(c['to'], fmt, cur)} {_in_period(c['to_period'], grain)}."
             d = top_driver.get(km.label)
             if d:
                 lead = max(d["items"], key=lambda i: i["share"])
-                detail += f" {lead['value']} accounts for {fmt_pct(lead['share'])} of the {'rise' if word == 'rose' else 'drop'}."
+                if lead["share"] <= 1:  # beyond 100% other values moved the other way: not one cause
+                    detail += f" {lead['value']} accounts for {fmt_pct(lead['share'])} of the {'rise' if word == 'rose' else 'drop'}."
             add("trend", abs(c["pct"]), f"{_sentence(km.label)} {word} {_change_words(fmt, cur, c['from'], c['to'], c['pct'])} {_in_period(c['to_period'], grain)}", detail, _sentiment(c["to"] - c["from"], km.polarity))
         o = t["overall"]
         if o and o["pct"] and len([p for p in t["points"] if p["value"] is not None]) >= 4 and all(counts[index[p]] >= MIN_PERIOD_ROWS for p in (o["from_period"], o["to_period"])):
             word = "rose" if o["to"] > o["from"] else "fell"
-            detail = f"{_sentence(km.label)} went from {fmt_value(o['from'], fmt, cur)} in {fmt_period(o['from_period'], grain)} to {fmt_value(o['to'], fmt, cur)} in {fmt_period(o['to_period'], grain)}."
+            detail = f"{_sentence(km.label)} went from {fmt_value(o['from'], fmt, cur)} {_in_period(o['from_period'], grain)} to {fmt_value(o['to'], fmt, cur)} {_in_period(o['to_period'], grain)}."
             if t["best"] and t["worst"]:
-                detail += f" The best period was {fmt_period(t['best']['period'], grain)} ({fmt_value(t['best']['value'], fmt, cur)}), the weakest {fmt_period(t['worst']['period'], grain)} ({fmt_value(t['worst']['value'], fmt, cur)})."
-            add("trend", abs(o["pct"]) * 0.9, f"{_sentence(km.label)} {word} {_change_words(fmt, cur, o['from'], o['to'], o['pct'])} from {fmt_period(o['from_period'], grain)} to {fmt_period(o['to_period'], grain)}", detail, _sentiment(o["to"] - o["from"], km.polarity))
+                detail += f" The best period was {_the_period(t['best']['period'], grain)} ({fmt_value(t['best']['value'], fmt, cur)}), the weakest {_the_period(t['worst']['period'], grain)} ({fmt_value(t['worst']['value'], fmt, cur)})."
+            add("trend", abs(o["pct"]) * 0.9, f"{_sentence(km.label)} {word} {_change_words(fmt, cur, o['from'], o['to'], o['pct'])} from {_the_period(o['from_period'], grain)} to {_the_period(o['to_period'], grain)}", detail, _sentiment(o["to"] - o["from"], km.polarity))
         s = t["seasonality"]
         if s:
             mean = sum(v["value"] for v in s["values"]) / len(s["values"])
@@ -838,26 +877,31 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         km = by_label[d["measure"]["label"]]
         fmt, cur, grain = km.fmt, km.currency, d["grain"]
         lead = max(d["items"], key=lambda i: i["share"])
+        if lead["share"] > 1 or km.label not in reliable:  # beyond 100%, other values offset it; few rows: noise
+            continue
         trend = next(t for t in result["trends"] if t["measure"]["label"] == km.label)
         pct = trend["change"]["pct"]
         rise = d["total_change"] > 0
-        p1, p2 = fmt_period(d["from_period"], grain), fmt_period(d["to_period"], grain)
+        p1, p2 = _the_period(d["from_period"], grain), _the_period(d["to_period"], grain)
         headline = f"{lead['value']} drove {fmt_pct(lead['share'])} of the {'rise' if rise else 'drop'} in {_mid(km.label)}"
         detail = (
             f"By {_mid(d['dimension']['label'])}, {_mid(km.label)} changed by {fmt_value(d['total_change'], fmt, cur)} from {p1} to {p2}; "
             f"{lead['value']} went from {fmt_value(lead['from'], fmt, cur)} to {fmt_value(lead['to'], fmt, cur)}."
         )
-        add("driver", lead["share"] * abs(pct or 0), headline, detail, _sentiment(d["total_change"], km.polarity))
+        add("driver", lead["share"] * abs(pct or 0), headline, detail, _sentiment(d["total_change"], km.polarity), (km.label, lead["share"], lead["change"]))
 
     for b in result["breakdowns"]:
         n, top = b["values_total"], b["items"][0]
-        if n < 3 or top["value"] == "(blank)" or b["top_share"]["top1"] < 1.5 / n:
+        if n < 3 or top["value"] == "(blank)" or b["top_share"]["top1"] < max(1.5 / n, 0.2):
             continue
         label, dim = _mid(b["measure"]["label"]), _mid(b["dimension"]["label"])
         headline = f"{top['value']} makes up {fmt_pct(b['top_share']['top1'])} of {label}"
-        detail = f"By {dim}, the top 3 of {n} make up {fmt_pct(b['top_share']['top3'])} of {label}"
-        detail += f", and {b['pareto_n']} of {n} make up 80%." if b["pareto_n"] < n else "."
-        add("concentration", b["top_share"]["top3"], headline, detail)
+        if n > 3:
+            detail = f"By {dim}, the top 3 of {n} make up {fmt_pct(b['top_share']['top3'])} of {label}"
+            detail += f", and {b['pareto_n']} of {n} make up 80%." if 3 < b["pareto_n"] < n else "."
+        else:
+            detail = f"By {dim}: " + ", ".join(f"{i['value']} {fmt_pct(i['share'])}" for i in b["items"]) + "."
+        add("concentration", b["top_share"]["top3"], headline, detail, key=(b["measure"]["label"], b["top_share"]["top1"]))
 
     gap_by_label = {g.label: g for g in ctx.gap_measures}
     for g in result["gaps"]:
@@ -873,7 +917,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
             f"{label} is {fmt_value(side['avg'], fmt, cur)} for {side['value']} ({side['n']} rows) and {fmt_value(other['avg'], fmt, cur)} "
             f"for {other['value']} ({other['n']} rows), against {fmt_value(g['overall'], fmt, cur)} overall, by {_mid(g['dimension']['label'])}."
         )
-        add("gap", abs(side["diff_pct"]), headline, detail)
+        add("gap", min(abs(side["diff_pct"]), 1.0), headline, detail, key=(gm.label, side["avg"], other["avg"]))
 
     for c in result["correlations"]:
         a, b, r = c["a"]["label"], c["b"]["label"], c["r"]
@@ -883,7 +927,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         else:
             headline = f"Higher {_mid(a)} goes with lower {_mid(b)} (r = {r:.2f})"
         detail = f"Across {c['n']:,} rows with both values. A correlation shows that two figures move together, not that one causes the other."
-        add("correlation", abs(r), headline, detail)
+        add("correlation", abs(r), headline, detail, key=(r, c["n"]))
 
     for o in result["outliers"]:
         col = o["column"]

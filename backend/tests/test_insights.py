@@ -370,3 +370,49 @@ def test_number_tokens_normalise_currency_suffixes_and_separators():
     for bad in ("$120,500", "19%", "35k", "1.2M"):
         assert not insights._supported(bad, allowed), bad
     assert math.isfinite(1.0)
+
+
+# ---------- sense checks found on the samples ----------
+def test_one_date_per_row_trends_only_the_row_count(tmp_path):
+    """Hire dates: salary or tenure by hire year describes cohorts, not change over time."""
+    rng = np.random.default_rng(3)
+    days = sorted(rng.choice(3300, size=60, replace=False))
+    frame = pd.DataFrame({
+        "employeeId": [f"E{i:03d}" for i in range(60)],
+        "hireDate": [(dt.date(2015, 1, 1) + dt.timedelta(days=int(d))).isoformat() for d in days],
+        "department": [["Eng", "Sales", "Ops"][i % 3] for i in range(60)],
+        "salary": rng.integers(40000, 140000, 60),
+        "tenure": rng.uniform(1, 10, 60).round(1),
+    })
+    result = _run(_load(tmp_path, {"staff": frame}))
+    assert [t["measure"]["agg"] for t in result["trends"]] == ["count"]
+
+
+def test_a_daily_series_is_trended_in_full(tmp_path):
+    t = _run(_load(tmp_path, {"sales": _weekday_sales()}))["trends"]
+    assert any(x["measure"]["agg"] == "sum" for x in t)
+
+
+def test_driver_beyond_the_total_change_is_not_told_as_a_share(monthly):
+    """A value that moved more than the total (others offset it) gets no 'drove 240%' sentence."""
+    result, facts = _analyse(monthly)
+    for f in facts:
+        if f.kind == "driver":
+            share = float(f.headline.split(" drove ")[1].split("%")[0])
+            assert share <= 100
+
+
+def test_mirrored_dimensions_give_one_fact(tmp_path):
+    frame = _salaries()
+    frame["site"] = frame["department"].map({"Eng": "S1", "Sales": "S2", "Ops": "S3", "HR": "S4"})  # same split
+    result, facts = _analyse(_load(tmp_path, {"staff": frame}))
+    assert len({g["dimension"]["ref"] for g in result["gaps"]}) == 2  # both shown in the section
+    assert len([f for f in facts if f.kind == "gap" and "Average salary" in f.headline]) == 1
+
+
+def test_three_value_concentration_lists_the_values(tmp_path):
+    frame = pd.DataFrame({"orderId": [f"O{i}" for i in range(10)], "store": ["A"] * 6 + ["B"] * 3 + ["C"], "amount": [10] * 10})
+    _, facts = _analyse(_load(tmp_path, {"sales": frame}))
+    fact = next(f for f in facts if f.kind == "concentration" and "total amount" in f.headline)
+    assert fact.headline == "A makes up 60% of total amount"
+    assert fact.detail == "By store: A 60%, B 30%, C 10%."
