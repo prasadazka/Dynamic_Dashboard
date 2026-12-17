@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any, Optional
 
 import duckdb
 
-from .db import QueryTimeout, open_readonly, run_query
+from .db import QueryBusy, QueryTimeout, open_readonly, run_query
 from .models import DatasetProfile
 from .plan import build_plan_prompt
 from .query import Filter
@@ -172,6 +173,8 @@ def _run_sql(
         return {"error": str(e)}
     except duckdb.Error as e:
         return {"error": str(e).splitlines()[0][:500]}
+    except QueryBusy:
+        raise  # the server is busy: the API answers 503, retrying would only wait again
     except Exception as e:  # never fail the whole question over one query: let the model try again
         log.exception("run_sql failed unexpectedly for: %s", sql[:500])
         return {"error": f"The query could not be run ({type(e).__name__}). Try a different, simpler query."}
@@ -211,14 +214,26 @@ def _result(spec: Any, results: list[dict]) -> Optional[dict]:
 
 
 def _pie_rows(rows: list[dict], x: str, y: str) -> list[dict]:
-    """Top slices plus "Other" for the rest, so the slices add up to the total of the rows."""
+    """Top slices plus "Other" for the rest, so the slices add up to the total of the rows.
+    A real "Other" value is never a slice of its own: it goes into the one "Other" slice."""
     limit = CHART_ROWS["pie"]
     if len(rows) <= limit:
         return rows
     ranked = sorted(rows, key=lambda r: (r[y] is None, -(r[y] or 0)))
-    head, rest = ranked[: limit - 1], ranked[limit - 1 :]
-    other = sum(r[y] or 0 for r in rest)
+    head = [r for r in ranked if r[x] != "Other"][: limit - 1]
+    other = sum(r[y] or 0 for r in rows) - sum(r[y] or 0 for r in head)
     return head + [{x: "Other", y: round(other, 10) if isinstance(other, float) else other}]
+
+
+_DATE_TEXT = re.compile(r"\d{4}-\d{2}(-\d{2}([ T][\d:.]+)?)?")
+
+
+def _oldest_first(rows: list[dict], x: str) -> list[dict]:
+    """Line rows by date when x holds dates (ISO text, e.g. '2024-03-01' or '2024-03'), blanks last."""
+    xs = [r[x] for r in rows if r[x] is not None]
+    if not xs or not all(isinstance(v, str) and _DATE_TEXT.fullmatch(v) for v in xs):
+        return rows
+    return sorted(rows, key=lambda r: (r[x] is None, r[x] or ""))
 
 
 def _chart_from(spec: Any, results: list[dict]) -> Optional[dict]:
@@ -247,6 +262,8 @@ def _chart_from(spec: Any, results: list[dict]) -> Optional[dict]:
     else:
         limit = CHART_ROWS[kind]
         rows, truncated = rows[:limit], more or len(rows) > limit
+        if kind == "line":
+            rows = _oldest_first(rows, x)
     chart = {"title": str(spec.get("title") or ""), "type": kind, "format": "number", "x": x, "series": ys, "rows": rows, "description": ""}
     if truncated:
         chart["truncated"] = True

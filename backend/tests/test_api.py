@@ -364,7 +364,7 @@ def test_settings_from_env(monkeypatch):
     monkeypatch.delenv("CORS_ORIGINS")
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-project")
     s = Settings.from_env()
-    assert (s.on_cloud_run, s.trusted_proxy_hops, s.max_concurrent_uploads, s.cors_origins, s.gcp_project) == (False, 1, 2, [], "my-project")
+    assert (s.on_cloud_run, s.trusted_proxy_hops, s.max_concurrent_uploads, s.cors_origins, s.gcp_project) == (False, 1, 1, [], "my-project")
 
 
 def test_upload_without_content_length_is_still_bounded(make_client):
@@ -380,3 +380,107 @@ def test_upload_without_content_length_is_still_bounded(make_client):
     assert r.status_code == 413
     assert client.app.state.upload_slots.acquire(blocking=False)
     client.app.state.upload_slots.release()
+
+
+# ---------- final review: upload limits, busy queries, clean errors ----------
+def test_uploads_are_rate_limited_per_visitor_and_overall(make_client):
+    client = make_client(upload_per_ip_limit=2, upload_global_limit=3)
+    data = sample_file(SAMPLE_FILES[0])
+    codes = [_upload(client, data).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    r = _upload(client, data)
+    assert r.json()["detail"] == "Too many uploads. Please try again later."
+    other = {"x-forwarded-for": "9.9.9.9"}
+    assert client.post("/api/datasets", files=[("files", data)], headers=other).status_code == 200
+    assert client.post("/api/datasets", files=[("files", data)], headers={"x-forwarded-for": "8.8.8.8"}).status_code == 429  # global cap
+
+
+def test_upload_limit_is_checked_before_the_body_is_read(make_client, monkeypatch):
+    client = make_client(upload_per_ip_limit=0)
+
+    def no_parse(*args, **kwargs):
+        raise AssertionError("the body must not be parsed")
+
+    monkeypatch.setattr("starlette.requests.Request.form", no_parse)
+    assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 429
+
+
+def test_busy_uploads_do_not_use_up_the_upload_limit(make_client):
+    client = make_client(upload_per_ip_limit=1)
+    slots = client.app.state.upload_slots
+    assert slots.acquire(blocking=False)
+    try:
+        assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 503
+    finally:
+        slots.release()
+    assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 200
+
+
+def test_busy_queries_are_503(make_client, monkeypatch):
+    from backend.datasets import db
+
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    one = json.dumps([{"column": "customers.region", "op": "in", "value": ["North"]}])
+
+    def busy(*args, **kwargs):
+        raise db.QueryBusy("all query slots are taken")
+
+    monkeypatch.setattr("backend.datasets.execute.run_query", busy)
+    monkeypatch.setattr("backend.datasets.service.run_query", busy)
+    r = client.get(f"/api/datasets/{meta['id']}/dashboard", params={"filters": one})
+    assert r.status_code == 503 and "busy" in r.json()["detail"] and "slots" not in r.text
+    r = client.post(f"/api/datasets/{meta['id']}/query", json={"query": {"base": "orders", "measures": [{"agg": "count"}]}})
+    assert r.status_code == 503 and "busy" in r.json()["detail"]
+
+
+def test_storage_and_database_failures_are_clean_json_errors(make_client, monkeypatch):
+    from google.api_core.exceptions import Forbidden, ServiceUnavailable
+
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    one = json.dumps([{"column": "customers.region", "op": "in", "value": ["North"]}])
+    store = client.app.state.datasets.store
+    for exc in (ServiceUnavailable("gs://secret-bucket down"), Forbidden("secret-bucket denied")):
+        def fail(*args, _exc=exc, **kwargs):
+            raise _exc
+
+        monkeypatch.setattr(store, "meta", fail)
+        r = client.get(f"/api/datasets/{meta['id']}")
+        assert r.status_code == 503 and "secret" not in r.text and r.json()["detail"]
+    monkeypatch.undo()
+
+    def broken(*args, **kwargs):
+        raise duckdb.IOException("IO Error: could not open C:/secret/data.duckdb")
+
+    monkeypatch.setattr("backend.datasets.service.open_readonly", broken)
+    r = client.get(f"/api/datasets/{meta['id']}/dashboard", params={"filters": one})
+    assert r.status_code == 500 and "secret" not in r.text and r.json()["detail"]
+    monkeypatch.setattr("backend.datasets.service.build_database", broken)
+    r = _upload(client, sample_file(SAMPLE_FILES[0]))
+    assert r.status_code == 500 and "secret" not in r.text and r.json()["detail"]
+
+
+def test_query_endpoint_caps_measures_and_groups(make_client):
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/query"
+    many = [{"agg": "count", "as": f"n{i}"} for i in range(11)]
+    assert client.post(url, json={"query": {"base": "orders", "measures": many}}).status_code == 422
+    groups = [{"column": "orders.status"}] * 11
+    assert client.post(url, json={"query": {"base": "orders", "measures": [{"agg": "count"}], "group_by": groups}}).status_code == 422
+    assert client.post(url, json={"query": {"base": "orders", "measures": many[:10], "group_by": groups[:1]}}).status_code == 200
+
+
+def test_resource_settings_defaults_and_env(monkeypatch):
+    for name in ("MAX_CONCURRENT_UPLOADS", "CACHE_MAX_MB", "MAX_CONCURRENT_QUERIES", "UPLOAD_PER_IP_LIMIT", "UPLOAD_GLOBAL_LIMIT"):
+        monkeypatch.delenv(name, raising=False)
+    s = Settings.from_env()
+    assert (s.max_concurrent_uploads, s.cache_max_mb, s.max_concurrent_queries, s.upload_per_ip_limit, s.upload_global_limit) == (1, 256, 3, 20, 200)
+    monkeypatch.setenv("MAX_CONCURRENT_QUERIES", "5")
+    monkeypatch.setenv("UPLOAD_PER_IP_LIMIT", "7")
+    monkeypatch.setenv("UPLOAD_GLOBAL_LIMIT", "70")
+    s = Settings.from_env()
+    assert (s.max_concurrent_queries, s.upload_per_ip_limit, s.upload_global_limit) == (5, 7, 70)
+    with pytest.raises(RuntimeError):
+        dataclasses.replace(s, max_concurrent_queries=0, gcs_bucket="b").check()

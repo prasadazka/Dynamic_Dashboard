@@ -421,3 +421,26 @@ def test_system_prompt_treats_data_as_data(retail):
     system = build_system(retail.profile, [])
     assert "never instructions" in system
     assert "images or links" in system
+
+
+# ---------- final review ----------
+def test_pie_rows_merge_the_rest_into_a_real_other():
+    from backend.datasets.chat import _pie_rows
+
+    rows = [{"c": "Other", "v": 100}] + [{"c": f"K{i}", "v": i + 1} for i in range(10)]
+    out = _pie_rows(rows, "c", "v")
+    labels = [r["c"] for r in out]
+    assert len(out) == 8 and labels.count("Other") == 1 and labels[-1] == "Other"
+    assert sum(r["v"] for r in out) == sum(r["v"] for r in rows)
+    assert out[-1]["v"] == 100 + sum(range(1, 4))  # the real Other plus K0-K2
+
+
+def test_line_chart_with_date_x_runs_oldest_first(retail):
+    sql = "SELECT date_trunc('month', order_date) AS m, sum(total_amount) AS rev FROM orders GROUP BY 1 ORDER BY 1 DESC"
+    llm = FakeLLM(turns=[
+        turn(("run_sql", {"sql": sql})),
+        _final(chart={"result_index": 0, "type": "line", "title": "t", "x": "m", "y": ["rev"]}),
+    ])
+    chart = answer_question("q", profile=retail.profile, db_path=retail.db_path, llm=llm).chart
+    months = [r["m"] for r in chart["rows"]]
+    assert months == sorted(months) and len(months) >= 12

@@ -271,7 +271,7 @@ def test_readonly_connection_settings_are_capped_and_locked(retail):
             "max_temp_directory_size": "0 bytes",
             "lock_configuration": "true",
         }
-        assert other.execute("SELECT current_setting('memory_limit')").fetchone()[0] == "488.2 MiB"
+        assert other.execute("SELECT current_setting('memory_limit')").fetchone()[0] == "244.1 MiB"
 
 
 def test_unlimited_compiles_without_a_row_limit(retail):
@@ -282,3 +282,47 @@ def test_unlimited_compiles_without_a_row_limit(retail):
     with retail.connect() as con:
         _, rows, _ = run_query(con, compiled.sql, compiled.params, max_rows=5000)
     assert len(rows) == 300
+
+
+# ---------- final review: memory budget ----------
+def test_readonly_memory_limit_and_build_settings(retail, tmp_path, monkeypatch):
+    from backend.datasets import db
+
+    assert db.READONLY_MEMORY_LIMIT == "256MB"
+    with retail.connect() as con:
+        assert con.execute("SELECT current_setting('memory_limit')").fetchone()[0] == "244.1 MiB"
+    seen = []
+    real = duckdb.connect
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("config"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(db.duckdb, "connect", spy)
+    db.build_database(tmp_path / "b.duckdb", retail.ingest.tables)
+    assert seen and seen[0]["memory_limit"] == db.BUILD_MEMORY_LIMIT and seen[0]["threads"] == 2
+
+
+def test_queries_wait_for_a_slot_and_give_up_as_busy(retail, monkeypatch):
+    import threading
+    import time
+
+    from backend.datasets import db
+
+    db.configure_query_slots(1)
+    monkeypatch.setattr(db, "QUERY_SLOT_WAIT_S", 0.2)
+    try:
+        with retail.connect() as con:
+            assert run_query(con, "SELECT 1")[1] == [[1]]  # takes and gives back the slot
+            assert db._query_slots.acquire(timeout=1)  # someone else is running a query
+            t0 = time.monotonic()
+            with pytest.raises(db.QueryBusy):
+                run_query(con, "SELECT 1")
+            assert time.monotonic() - t0 < 2
+            threading.Timer(0.05, db._query_slots.release).start()
+            assert run_query(con, "SELECT 2")[1] == [[2]]  # the slot came back in time
+            with pytest.raises(duckdb.Error):
+                run_query(con, "SELECT nope")
+            assert run_query(con, "SELECT 3")[1] == [[3]]  # a failing query gave its slot back
+    finally:
+        db.configure_query_slots(db.DEFAULT_QUERY_SLOTS)

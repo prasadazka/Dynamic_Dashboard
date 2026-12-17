@@ -1,7 +1,9 @@
 """HTTP API for datasets.
 
-Endpoints are sync (def) so FastAPI runs them in its thread pool, except upload: it checks
-the size and takes an upload slot before the multipart body is read, then processes in the pool.
+Endpoints are sync (def) so FastAPI runs them in its thread pool, except upload: it checks the
+size, takes an upload slot and checks the hourly upload limit before the multipart body is read,
+then processes in the pool. Busy queries (503), storage and database failures are mapped to
+clean JSON errors in main.py.
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ MAX_FILTERS = 20
 MAX_FILTER_VALUES = 100
 MAX_FILTERS_PARAM_CHARS = 8000
 MULTIPART_SLACK_BYTES = 1024 * 1024  # boundaries and part headers on top of the file bytes
+MAX_QUERY_ITEMS = 10  # measures, and group_by, of one POST /query
 
 
 def _check_filter(f: Filter) -> Filter:
@@ -50,6 +53,8 @@ class QueryRequest(BaseModel):
 
     @model_validator(mode="after")
     def _bounded_query_filters(self) -> "QueryRequest":
+        if len(self.query.measures) > MAX_QUERY_ITEMS or len(self.query.group_by) > MAX_QUERY_ITEMS:
+            raise ValueError(f"A query can have at most {MAX_QUERY_ITEMS} measures and {MAX_QUERY_ITEMS} group_by.")
         self.query.filters = _filters_adapter.validate_python(self.query.filters)
         return self
 
@@ -109,6 +114,9 @@ async def upload(request: Request):
     if not slots.acquire(blocking=False):
         raise HTTPException(503, "The server is busy processing other uploads. Please try again in a minute.")
     try:
+        # After the slot (a busy server doesn't use up the visitor's uploads), before the body is read.
+        if not request.app.state.upload_limiter.allow(_client_ip(request)):
+            raise HTTPException(429, "Too many uploads. Please try again later.")
         received = 0
         receive = request.receive
 

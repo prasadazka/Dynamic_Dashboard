@@ -73,11 +73,22 @@ class GcsBackend:
 
         self.bucket = storage.Client().bucket(bucket)
 
+    # Dataset keys are new random ids, written once. if_generation_match=0 ("only if it doesn't
+    # exist yet") makes the client's retries safe; a retry that finds the object already there
+    # means an earlier attempt landed, which is success.
     def upload(self, key: str, source: Path) -> None:
-        self.bucket.blob(key).upload_from_filename(str(source))
+        self._create(lambda blob: blob.upload_from_filename(str(source), if_generation_match=0), key)
 
     def upload_bytes(self, key: str, data: bytes) -> None:
-        self.bucket.blob(key).upload_from_string(data)
+        self._create(lambda blob: blob.upload_from_string(data, if_generation_match=0), key)
+
+    def _create(self, write, key: str) -> None:
+        from google.api_core.exceptions import PreconditionFailed
+
+        try:
+            write(self.bucket.blob(key))
+        except PreconditionFailed:
+            log.info("%s already exists (an earlier attempt of this upload landed)", key)
 
     def download(self, key: str, dest: Path) -> None:
         from google.api_core.exceptions import NotFound

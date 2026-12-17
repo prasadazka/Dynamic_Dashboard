@@ -150,7 +150,9 @@ Rules:
 - Refer to columns as "table.column", using only the tables and columns listed.
 - A query may use columns from another table only if that table is reachable from the query's base table by following the listed links in the from -> to direction.
 - KPI queries: exactly one measure and no group_by. Add "trend" (a date column of the base table, with a grain) only when the base table has a date column.
-- Charts: "line" needs a date column with a grain as its first group_by; "bar" and "pie" take one group_by; "stacked_bar" takes two group_by and one measure; "table" is for top-N lists (set sort and limit).
+- Charts: "line" needs a date column with a grain as its first group_by; "bar" and "pie" take one group_by; "stacked_bar" takes two group_by and one measure; "table" is for top-N lists (set sort and limit). A pie needs sum or count.
+- Measures shown together share one unit: never mix money, counts and percents in one chart.
+- Format "percent" only for ratios, avg/min/max of percent columns, or avg of a yes/no column (the share of yeses).
 - Use sum/avg only on numeric measure columns. Use count or count_distinct for ids.
 - sum/avg only columns of the query's base table. A linked table's value repeats once per base row, so to total e.g. departments.budget use that table as the base.
 - A rate or per-unit figure (conversion rate, defect rate, ROAS, cost per kg) is ONE measure with agg "ratio", never two measures. Example: {"agg": "ratio", "numerator_agg": "sum", "numerator_column": "production.defects", "denominator_agg": "sum", "denominator_column": "production.units_produced", "as": "defect_rate"}. Give rate ratios format "percent" (a ratio of 0.04 is shown as 4%); give per-unit ratios such as ROAS or cost per kg format "number" or "currency".
@@ -213,11 +215,47 @@ def _check_measures(q: Query, profile: DatasetProfile) -> None:
 
 
 def _is_percent(m: Measure, q: Query, profile: DatasetProfile) -> bool:
+    """Can be shown as a percent: a ratio, an avg/min/max of a percent column, or the share of yeses."""
     if m.agg == "ratio":
         return True
     if m.agg not in ("avg", "min", "max") or not m.column:
         return False
-    return resolve_column(m.column, profile, q.base)[1].hint == "percent"
+    col = resolve_column(m.column, profile, q.base)[1]
+    return col.hint == "percent" or (m.agg == "avg" and col.dtype == "boolean")
+
+
+def _measure_format(m: Measure, q: Query, profile: DatasetProfile) -> Optional[str]:
+    """The format a measure's own values call for; None for ratios (rates, money per unit, ...)."""
+    if m.agg == "ratio":
+        return None
+    if m.agg in ("count", "count_distinct") or not m.column:
+        return "number"
+    if _is_percent(m, q, profile):
+        return "percent"
+    hint = resolve_column(m.column, profile, q.base)[1].hint
+    return "currency" if hint == "currency" and m.agg in ("sum", "avg", "min", "max") else "number"
+
+
+def infer_format(q: Query, profile: DatasetProfile) -> str:
+    """Format of an item without an explicit one, from its first measure."""
+    m = q.measures[0]
+    if m.agg in ("count", "count_distinct", "ratio") or not m.column:
+        return "number"
+    try:
+        _, col = resolve_column(m.column, profile, q.base)
+    except QueryError:
+        return "number"
+    return {"currency": "currency", "percent": "percent"}.get(col.hint or "", "number")
+
+
+def _check_format(fmt: Optional[str], q: Query, profile: DatasetProfile, what: str) -> None:
+    """Validate against the format the item will be shown in (explicit, or inferred from measures[0])."""
+    shown = fmt or infer_format(q, profile)
+    if shown == "percent" and not all(_is_percent(m, q, profile) for m in q.measures):
+        raise QueryError(f"A percent {what} can only show rates, percent columns or shares of yes/no columns.")
+    units = {f for f in (_measure_format(m, q, profile) for m in q.measures) if f}
+    if len(units) > 1:
+        raise QueryError(f"A {what}'s measures must share one format; these mix {' and '.join(sorted(units))}.")
 
 
 def _coarsen(g: GroupBy, col: ColumnProfile) -> None:
@@ -241,11 +279,14 @@ def _check_kpi(k: KpiSpec, profile: DatasetProfile) -> None:
     if len(k.query.measures) != 1:
         raise QueryError("A KPI needs exactly one measure.")
     _check_measures(k.query, profile)
+    _check_format(k.format, k.query, profile, "KPI")
     compile_query(k.query, profile)
     if k.trend:
-        _, col = resolve_column(k.trend.column, profile, k.query.base)
+        table, col = resolve_column(k.trend.column, profile, k.query.base)
         if col.dtype != "date":
             raise QueryError("A KPI trend needs a date column.")
+        if table != k.query.base:
+            raise QueryError(f"A KPI trend needs a date column of its base table '{k.query.base}'.")
         k.trend.grain = k.trend.grain or "month"
         compile_query(k.query.model_copy(update={"group_by": [k.trend]}), profile)
 
@@ -269,7 +310,7 @@ def _check_chart(c: ChartSpec, profile: DatasetProfile) -> None:
             raise QueryError(f"A {c.type} chart needs exactly one group_by.")
         if c.type == "pie" and len(q.measures) != 1:
             raise QueryError("A pie chart takes one measure.")
-        if c.type == "pie" and q.measures[0].agg not in ("sum", "count", "count_distinct"):
+        if c.type == "pie" and q.measures[0].agg not in ("sum", "count"):
             raise QueryError("A pie chart needs a measure that adds up (sum or count).")
         if len(q.measures) > 3:
             raise QueryError("A bar chart takes at most three measures.")
@@ -279,8 +320,7 @@ def _check_chart(c: ChartSpec, profile: DatasetProfile) -> None:
     elif c.type == "table" and n > 3:
         raise QueryError("A table takes at most three group_by.")
     _check_measures(q, profile)
-    if c.format == "percent" and not all(_is_percent(m, q, profile) for m in q.measures):
-        raise QueryError("A percent chart can only show rates or percent columns.")
+    _check_format(c.format, q, profile, "chart")
     cap = CHART_LIMITS[c.type]
     q.limit = max(1, min(q.limit or cap, cap)) if cap else None
     compile_query(q, profile)

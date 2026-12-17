@@ -58,11 +58,12 @@ def test_execute_matches_pandas(retail):
     assert revenue["value"] == pytest.approx(orders["total_amount"].sum())
     assert revenue["format"] == "currency"
     monthly = orders.groupby(orders["order_date"].dt.to_period("M"))["total_amount"].sum()
-    # Orders end on 2024-12-30, so December is not over: the trend compares November with October.
-    assert orders["order_date"].max() < pd.Timestamp("2024-12-31")
-    assert (revenue["trend"]["period"], revenue["trend"]["previous_period"]) == ("2024-11-01", "2024-10-01")
-    assert revenue["trend"]["latest"] == pytest.approx(monthly.iloc[-2])
-    assert revenue["trend"]["previous"] == pytest.approx(monthly.iloc[-3])
+    # Orders end on 2024-12-30, one day short of December's end, but November's orders have gaps of
+    # up to 4 days: at that spacing December is complete, so it is compared with November.
+    assert orders["order_date"].max() == pd.Timestamp("2024-12-30")
+    assert (revenue["trend"]["period"], revenue["trend"]["previous_period"]) == ("2024-12-01", "2024-11-01")
+    assert revenue["trend"]["latest"] == pytest.approx(monthly.iloc[-1])
+    assert revenue["trend"]["previous"] == pytest.approx(monthly.iloc[-2])
     assert result["kpis"][1]["value"] == 300
 
     line, bar, stacked, pie = result["charts"]
@@ -581,3 +582,196 @@ def test_mixed_or_name_only_currency_has_no_code(tmp_path, retail):
     with retail.connect() as con:
         result = execute_dashboard(con, retail.profile, plan)
     assert result["kpis"][0]["format"] == "currency" and "currency" not in result["kpis"][0]
+
+
+# ---------- final review: "Other" collisions, percent KPIs, effective formats, trends, truncation ----------
+def _with_real_other(tmp_path, n_cats: int = 10):
+    """Orders whose category column has a real "Other" value (the biggest one) next to n_cats others."""
+    rows = []
+    cats = [f"K{i:02d}" for i in range(n_cats)] + ["Other"]
+    for i in range(400):
+        c = cats[i % len(cats)]
+        rows.append({"orderId": f"O{i:04d}", "region": ["North", "South"][i % 2], "category": c,
+                     "units": 1000 if c == "Other" else 10 + cats.index(c)})
+    df = pd.DataFrame(rows)
+    return _frame(tmp_path, df, "orders.csv"), df
+
+
+def test_pivot_merges_folded_rest_into_a_real_other_series(tmp_path):
+    data, df = _with_real_other(tmp_path)
+    raw = _plan(charts=[{"title": "Units by region and category", "type": "stacked_bar", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.units", "as": "u"}], "group_by": [{"column": "orders.region"}, {"column": "orders.category"}]}}])
+    chart = _run(data, raw)["charts"][0]
+    assert chart["series"].count("Other") == 1 and len(chart["series"]) == MAX_SERIES
+    totals = {r["region"]: sum(v for k, v in r.items() if k != "region") for r in chart["rows"]}
+    assert totals == pytest.approx(df.groupby("region")["units"].sum().to_dict())
+    shown = [s for s in chart["series"] if s != "Other"]
+    rest = df[~df["category"].isin(shown)].groupby("region")["units"].sum()
+    assert {r["region"]: r["Other"] for r in chart["rows"]} == pytest.approx(rest.to_dict())
+
+
+def test_pie_merges_folded_rest_into_a_real_other_slice(tmp_path):
+    data, df = _with_real_other(tmp_path)
+    raw = _plan(charts=[{"title": "Units by category", "type": "pie", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.units", "as": "u"}], "group_by": [{"column": "orders.category"}]}}])
+    rows = _run(data, raw)["charts"][0]["rows"]
+    labels = [r["category"] for r in rows]
+    assert labels.count("Other") == 1 and len(rows) == 8 and labels[-1] == "Other"
+    assert sum(r["u"] for r in rows) == pytest.approx(df["units"].sum())
+    named = labels[:-1]
+    assert rows[-1]["u"] == pytest.approx(df[~df["category"].isin(named)]["units"].sum())
+
+
+def _bool_rates(tmp_path):
+    n = 100
+    df = pd.DataFrame({
+        "visitId": [f"V{i:04d}" for i in range(n)],
+        "region": [["North", "South"][i % 2] for i in range(n)],
+        "amount": [float(10 + i) for i in range(n)],
+        "converted": ["yes" if i % 25 == 0 else "no" for i in range(n)],
+        "satisfactionPct": [50 + i % 40 for i in range(n)],
+    })
+    data = _frame(tmp_path, df, "visits.csv")
+    cols = {c.name: c for c in data.profile.tables[0].columns}
+    assert cols["converted"].dtype == "boolean"
+    cols["satisfaction_pct"].hint = "percent"
+    cols["amount"].hint = "currency"
+    return data, df
+
+
+def test_percent_kpi_on_a_boolean_average_is_scaled_and_other_percent_kpis_are_checked(tmp_path):
+    data, df = _bool_rates(tmp_path)
+    avg_conv = {"agg": "avg", "column": "visits.converted", "as": "cr"}
+    raw = _plan(
+        kpis=[_measure_kpi("visits", avg_conv, "percent"),
+              _measure_kpi("visits", {"agg": "sum", "column": "visits.amount", "as": "x"}, "percent"),
+              _measure_kpi("visits", {"agg": "count", "as": "x"}, "percent"),
+              _measure_kpi("visits", {"agg": "avg", "column": "visits.satisfaction_pct", "as": "x"}, "percent")],
+        charts=[{"title": "Conversion by region", "type": "bar", "format": "percent", "query": {"base": "visits", "measures": [avg_conv], "group_by": [{"column": "visits.region"}]}}],
+    )
+    plan, dropped = validate_plan(raw, data.profile)
+    assert len(plan.kpis) == 2 and len(dropped) == 2 and all("percent" in d for d in dropped)
+    with data.connect() as con:
+        result = execute_dashboard(con, data.profile, plan)
+    conv, sat = result["kpis"]
+    assert conv["value"] == pytest.approx(4.0)
+    assert sat["value"] == pytest.approx(df["satisfactionPct"].mean())  # already 0-100: not scaled
+    by_region = df.assign(c=df["converted"].eq("yes")).groupby("region")["c"].mean() * 100
+    assert {r["region"]: r["cr"] for r in result["charts"][0]["rows"]} == pytest.approx(by_region.to_dict())
+
+
+def test_charts_are_validated_against_their_effective_format(tmp_path):
+    data, _ = _bool_rates(tmp_path)
+    sat = {"agg": "avg", "column": "visits.satisfaction_pct", "as": "sat"}
+    amt = {"agg": "sum", "column": "visits.amount", "as": "amt"}
+    count = {"agg": "count", "as": "n"}
+    by = [{"column": "visits.region"}]
+    raw = _plan(charts=[
+        {"title": "Percent first", "type": "bar", "query": {"base": "visits", "measures": [sat, amt], "group_by": by}},
+        {"title": "Money first", "type": "bar", "query": {"base": "visits", "measures": [amt, sat], "group_by": by}},
+        {"title": "Money and count", "type": "bar", "query": {"base": "visits", "measures": [amt, count], "group_by": by}},
+        {"title": "Satisfaction", "type": "bar", "query": {"base": "visits", "measures": [sat], "group_by": by}},
+        {"title": "Money twice", "type": "bar", "query": {"base": "visits", "measures": [amt, {**amt, "agg": "avg", "as": "avg_amt"}], "group_by": by}},
+    ])
+    plan, dropped = validate_plan(raw, data.profile)
+    assert [c.title for c in plan.charts] == ["Satisfaction", "Money twice"]
+    assert len(dropped) == 3
+
+
+def _trend_of(tmp_path, dates, grain="month", name="sales.csv"):
+    df = pd.DataFrame({"saleId": [f"S{i:05d}" for i in range(len(dates))], "saleDate": [str(d)[:10] for d in dates], "amount": 100.0})
+    data = _frame(tmp_path, df, name)
+    t = data.profile.tables[0].name
+    return _run(data, _plan([_revenue_kpi(t, grain=grain)]))["kpis"][0]["trend"]
+
+
+def _days(start, end, weekdays=range(7)):
+    return [d for d in pd.date_range(start, end, freq="D") if d.weekday() in weekdays]
+
+
+def test_trend_completeness_follows_the_data_cadence(tmp_path):
+    # Monthly snapshots dated the 1st: December is complete.
+    snapshots = [d for d in pd.date_range("2024-01-01", "2024-12-01", freq="MS") for _ in range(5)]
+    assert _trend_of(tmp_path, snapshots, name="a.csv")["period"] == "2024-12-01"
+    # Weekday-only data through Friday 29 November: November is complete.
+    weekdays = _days("2024-09-02", "2024-11-29", range(5))
+    assert _trend_of(tmp_path, weekdays, name="b.csv")["period"] == "2024-11-01"
+    # ...but through Wednesday 27 November it isn't.
+    assert _trend_of(tmp_path, _days("2024-09-02", "2024-11-27", range(5)), name="c.csv")["period"] == "2024-10-01"
+    # Week grain, Monday-Saturday data ending on a Saturday: that week is complete.
+    trend = _trend_of(tmp_path, _days("2024-09-02", "2024-11-30", range(6)), grain="week", name="d.csv")
+    assert (trend["period"], trend["previous_period"]) == ("2024-11-25", "2024-11-18")
+    # Week grain, weekday data ending on a Friday.
+    assert _trend_of(tmp_path, _days("2024-09-02", "2024-11-29", range(5)), grain="week", name="e.csv")["period"] == "2024-11-25"
+    # Daily data with three days of the latest week vs a full week before it: partial.
+    assert _trend_of(tmp_path, _days("2024-09-02", "2024-11-27"), grain="week", name="f.csv")["period"] == "2024-11-18"
+    # Daily data ending 28 March after a full (shorter) February: March is partial.
+    assert _trend_of(tmp_path, _days("2025-01-01", "2025-03-28"), name="g.csv")["period"] == "2025-02-01"
+
+
+def test_a_failing_trend_keeps_the_kpi_value(tmp_path, monkeypatch):
+    import duckdb
+
+    from backend.datasets import execute
+
+    data = _frame(tmp_path, _daily("2024-01-01", "2024-03-31"))
+    t = data.profile.tables[0].name
+
+    def boom(*args, **kwargs):
+        raise duckdb.InvalidInputException("trend broke")
+
+    monkeypatch.setattr(execute, "_trend", boom)
+    kpi = _run(data, _plan([_revenue_kpi(t)]))["kpis"][0]
+    assert kpi["value"] == pytest.approx(9100.0) and kpi["trend"] is None and "error" not in kpi
+
+
+def test_kpi_trend_must_use_a_date_of_the_base_table(tmp_path):
+    orders = pd.DataFrame({"orderId": [f"O{i:03d}" for i in range(60)], "customerId": [f"C{i % 12:02d}" for i in range(60)],
+                           "orderDate": [str(d.date()) for d in pd.date_range("2024-01-01", periods=60, freq="D")], "amount": 5.0})
+    customers = pd.DataFrame({"customerId": [f"C{i:02d}" for i in range(12)], "signupDate": [f"2023-{i + 1:02d}-01" for i in range(12)],
+                              "region": ["N", "S", "E"] * 4})
+    sub = tmp_path / "linked"
+    sub.mkdir()
+    data = Loaded([("orders.csv", orders.to_csv(index=False).encode()), ("customers.csv", customers.to_csv(index=False).encode())], sub)
+    assert any(l.from_table == "orders" and l.to_table == "customers" for l in data.profile.links)
+    kpi = {"label": "Revenue", "query": {"base": "orders", "measures": [{"agg": "sum", "column": "orders.amount", "as": "r"}]}}
+    plan, dropped = validate_plan(_plan([{**kpi, "trend": {"column": "customers.signup_date", "grain": "month"}},
+                                         {**kpi, "label": "Revenue 2", "trend": {"column": "orders.order_date", "grain": "month"}}]), data.profile)
+    assert [k.label for k in plan.kpis] == ["Revenue 2"] and "base table" in dropped[0]
+
+
+def test_count_distinct_is_never_folded_into_other(big):
+    distinct = {"agg": "count_distinct", "column": "orders.order_id", "as": "n"}
+    pie = {"title": "Orders by category", "type": "pie", "query": {"base": "orders", "measures": [distinct], "group_by": [{"column": "orders.category"}]}}
+    plan, dropped = validate_plan(_plan(charts=[pie]), big.profile)
+    assert not plan.charts and "pie" in dropped[0]
+    stored = DashboardPlan(title="t", domain="d", charts=[
+        ChartSpec.model_validate(pie),
+        ChartSpec(title="s", type="stacked_bar", query=Query(base="orders", measures=[distinct], group_by=[{"column": "orders.region"}, {"column": "orders.category"}])),
+    ])
+    with big.connect() as con:
+        stored_pie, stacked = execute_dashboard(con, big.profile, stored)["charts"]
+    assert len(stored_pie["rows"]) == 8 and "Other" not in [r["category"] for r in stored_pie["rows"]]
+    assert stored_pie["truncated"] is True
+    assert "Other" not in stacked["series"] and len(stacked["series"]) == MAX_SERIES and stacked["truncated"] is True
+
+
+def test_dashboard_charts_flag_rows_that_were_cut(big):
+    rev = {"agg": "sum", "column": "orders.amount", "as": "rev"}
+    raw = _plan(charts=[
+        {"title": "By category", "type": "bar", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.category"}]}},
+        {"title": "By month", "type": "bar", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.order_date", "grain": "month"}]}},
+        {"title": "All categories", "type": "table", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.category"}], "sort": {"by": "rev"}}},
+        {"title": "Top 5", "type": "table", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.category"}], "sort": {"by": "rev"}, "limit": 5}},
+        {"title": "By region", "type": "bar", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.region"}]}},
+        {"title": "By month and region", "type": "stacked_bar", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.order_date", "grain": "month"}, {"column": "orders.region"}]}},
+        {"title": "By year and region", "type": "stacked_bar", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.order_date", "grain": "year"}, {"column": "orders.region"}]}},
+        {"title": "Monthly table", "type": "table", "query": {"base": "orders", "measures": [rev], "group_by": [{"column": "orders.order_date", "grain": "month"}]}},
+    ])
+    cat, month, table, top5, region, stacked_m, stacked_y, monthly = _run(big, raw)["charts"]
+    assert len(cat["rows"]) == 12 and cat["truncated"] is True
+    assert len(month["rows"]) == 12 and month["truncated"] is True and month["rows"][-1]["order_date_month"] == "2024-12-01"
+    assert len(table["rows"]) == 50 and table["truncated"] is True
+    assert len(top5["rows"]) == 5 and not top5.get("truncated")
+    assert len(region["rows"]) == 4 and not region.get("truncated")
+    assert len(stacked_m["rows"]) == 36 and stacked_m["truncated"] is True
+    assert not stacked_y.get("truncated")
+    assert monthly["x_grain"] == "month"

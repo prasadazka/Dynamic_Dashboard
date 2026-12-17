@@ -348,3 +348,38 @@ def test_rate_limiter_forgets_idle_visitors():
     now[0] = 90  # within a window of the last sweep: no sweep yet, limits still right
     assert rl.allow("new")
     assert len(rl._keys) == 101
+
+
+class _RecordingBlob:
+    def __init__(self, calls, exc=None):
+        self.calls, self.exc = calls, exc
+
+    def upload_from_string(self, data, **kwargs):
+        self.calls.append(("string", kwargs))
+        if self.exc:
+            raise self.exc
+
+    def upload_from_filename(self, filename, **kwargs):
+        self.calls.append(("file", kwargs))
+        if self.exc:
+            raise self.exc
+
+
+def test_gcs_uploads_only_create_new_objects_so_retries_are_safe(tmp_path):
+    from google.api_core.exceptions import PreconditionFailed, ServiceUnavailable
+
+    calls = []
+    backend = GcsBackend.__new__(GcsBackend)
+    backend.bucket = type("B", (), {"blob": lambda self, key: _RecordingBlob(calls)})()
+    src = tmp_path / "f"
+    src.write_bytes(b"x")
+    backend.upload_bytes("datasets/x/meta.json", b"{}")
+    backend.upload("datasets/x/data.duckdb", src)
+    assert [kw["if_generation_match"] for _, kw in calls] == [0, 0]
+    # A retry whose first attempt already landed: the object is ours, so that's success.
+    backend.bucket = type("B", (), {"blob": lambda self, key: _RecordingBlob(calls, PreconditionFailed("exists"))})()
+    backend.upload_bytes("datasets/x/meta.json", b"{}")
+    backend.upload("datasets/x/data.duckdb", src)
+    backend.bucket = type("B", (), {"blob": lambda self, key: _RecordingBlob(calls, ServiceUnavailable("down"))})()
+    with pytest.raises(ServiceUnavailable):
+        backend.upload_bytes("datasets/x/meta.json", b"{}")

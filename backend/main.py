@@ -7,12 +7,14 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI
+import duckdb
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from backend.api.datasets import router as datasets_router
 from backend.config import Settings
+from backend.datasets.db import QueryBusy, configure_query_slots
 from backend.datasets.llm import make_llm
 from backend.datasets.ratelimit import RateLimiter
 from backend.datasets.service import DatasetService
@@ -20,6 +22,31 @@ from backend.datasets.store import DatasetStore, make_store
 
 _MISSING: Any = object()
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend_dist"
+log = logging.getLogger(__name__)
+
+
+def _add_error_handlers(app: FastAPI) -> None:
+    """Failures below the API (busy, storage, database files) as clean JSON with a generic message."""
+
+    def busy(request: Request, exc: Exception):
+        return JSONResponse({"detail": "The server is busy right now. Please try again in a few seconds."}, status_code=503)
+
+    def database(request: Request, exc: Exception):
+        log.error("Database error on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse({"detail": "Something went wrong reading this dataset. Please try again."}, status_code=500)
+
+    app.add_exception_handler(QueryBusy, busy)
+    app.add_exception_handler(duckdb.Error, database)
+    try:
+        from google.api_core.exceptions import GoogleAPIError
+    except ImportError:  # pragma: no cover - google-cloud-storage is a production dependency
+        return
+
+    def storage(request: Request, exc: Exception):
+        log.error("Cloud Storage error on %s %s: %r", request.method, request.url.path, exc)
+        return JSONResponse({"detail": "Storage is unavailable right now. Please try again in a minute."}, status_code=503)
+
+    app.add_exception_handler(GoogleAPIError, storage)
 
 
 def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, store: Optional[DatasetStore] = None) -> FastAPI:
@@ -39,7 +66,10 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
     app.state.settings = settings
     app.state.datasets = DatasetService(store, llm, max_tables=settings.max_sheets, max_rows=settings.max_rows)
     app.state.chat_limiter = RateLimiter(settings.chat_per_ip_limit, settings.chat_global_limit)
+    app.state.upload_limiter = RateLimiter(settings.upload_per_ip_limit, settings.upload_global_limit)
     app.state.upload_slots = threading.BoundedSemaphore(settings.max_concurrent_uploads)
+    configure_query_slots(settings.max_concurrent_queries)  # process-wide, like DuckDB's memory
+    _add_error_handlers(app)
     app.include_router(datasets_router)
 
     @app.get("/healthz")
