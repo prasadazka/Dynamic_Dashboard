@@ -75,11 +75,11 @@ They use the same filters as the dashboard. The full-data result is computed on 
 ### Storage and service
 
 - **`DatasetStore`**: add `read_json(dataset_id, name)` and `write_json(dataset_id, name, obj)`.
-  - Only `name == "analytics.json"` is allowed.
+  - Only names of the form `analytics-v{N}.json` (N a positive integer, no leading zero) are allowed.
   - They use the backend's `upload_bytes` / `download` under the dataset's key prefix (with `if_generation_match=0` semantics: a 412 counts as success) and the local cache directory.
   - `read_json` returns `None` when the file is missing.
 - **`DatasetService.analytics(dataset_id, filters)`:**
-  - **No filters:** return the saved `analytics.json` when its `version` matches `ANALYTICS_VERSION` (1). Otherwise compute it, narrate it (if `llm`), save it and return it.
+  - **No filters:** return the saved `analytics-v{ANALYTICS_VERSION}.json` (currently v2) when its `version` matches. Otherwise compute it, narrate it (if `llm`), save it under that name and return it. Saved files are create-only on Cloud Storage, so each version has its own file: bumping `ANALYTICS_VERSION` recomputes, and other versions' files are never read.
   - **With filters:** compute with rule-based insights. Cache in an in-process LRU (64 entries, keyed by the dataset id and the canonical filter JSON).
 - **`DatasetService.preview(dataset_id, table, limit=50)`:** the first `limit` rows (at most 100) of one table, through `run_query`, as `{columns, rows}`. The table must exist in the profile.
 - **`DatasetService.get`:**

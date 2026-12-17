@@ -27,10 +27,15 @@ from .store import DatasetStore, new_dataset_id
 log = logging.getLogger(__name__)
 
 
-ANALYTICS_FILE = "analytics.json"
 ANALYTICS_CACHE_SIZE = 64  # filtered analytics kept in memory (and unfiltered ones not saved)
 ANALYTICS_RETRY_S = 600  # an unfiltered result saved without AI wording (the AI failed) is retried after this
 MAX_PREVIEW_ROWS = 100
+
+
+def analytics_file() -> str:
+    """Where this version's unfiltered analytics are saved. Saved files are never replaced (Cloud
+    Storage writes are create-only), so each ANALYTICS_VERSION has its own file and a bump recomputes."""
+    return f"analytics-v{ANALYTICS_VERSION}.json"
 
 
 class ChatUnavailable(Exception):
@@ -174,7 +179,7 @@ class DatasetService:
     # ---------- analytics ----------
     def analytics(self, dataset_id: str, filters: list[Filter] | tuple = ()) -> dict[str, Any]:
         """The Analytics tab. Unfiltered: computed on first view, worded by Gemini if configured,
-        saved as analytics.json. Filtered: rule-based wording, kept in an in-memory LRU."""
+        saved as analytics-v{ANALYTICS_VERSION}.json. Filtered: rule-based wording, kept in an in-memory LRU."""
         filters = list(filters)
         if filters:
             key = (dataset_id, json.dumps([f.model_dump(mode="json") for f in filters], sort_keys=True, default=str))
@@ -198,13 +203,13 @@ class DatasetService:
             meta = self.store.meta(dataset_id)
             result = self._compute_analytics(dataset_id, meta, [], narrated=self.llm is not None)
             if result["narrative"] == "ai" or self.llm is None:
-                self.store.write_json(dataset_id, ANALYTICS_FILE, result)
+                self.store.write_json(dataset_id, analytics_file(), result)
             else:  # the AI failed: serve the rule-based result for a while, then try again
                 self._cache_analytics(key, result)
             return result
 
     def _saved_analytics(self, dataset_id: str) -> Optional[dict[str, Any]]:
-        saved = self.store.read_json(dataset_id, ANALYTICS_FILE)
+        saved = self.store.read_json(dataset_id, analytics_file())
         return saved if isinstance(saved, dict) and saved.get("version") == ANALYTICS_VERSION else None
 
     def _compute_analytics(self, dataset_id: str, meta: dict[str, Any], filters: list[Filter], *, narrated: bool) -> dict[str, Any]:

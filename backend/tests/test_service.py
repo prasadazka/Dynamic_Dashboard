@@ -60,6 +60,8 @@ def test_create_works_without_a_heavy_slot(tmp_path):
 
 
 # ---------- analytics, preview, get ----------
+import json
+import threading
 import time as _time
 
 import pytest
@@ -102,7 +104,7 @@ def test_analytics_is_narrated_once_saved_and_reused(retail_service, tmp_path, m
     assert first["version"] == ANALYTICS_VERSION and first["narrative"] == "ai"
     assert first["filtered"] is False and first["applied_filters"] == [] and first["skipped_filters"] == []
     assert all(i["headline"].startswith("AI: ") for i in first["insights"]) and len(first["insights"]) >= 3
-    assert (tmp_path / "bucket" / "datasets" / dataset_id / "analytics.json").is_file()
+    assert (tmp_path / "bucket" / "datasets" / dataset_id / f"analytics-v{ANALYTICS_VERSION}.json").is_file()
     assert service.analytics(dataset_id) == first
     assert len(llm.json_calls) == 1 and len(computes) == 1
 
@@ -111,19 +113,90 @@ def test_analytics_is_narrated_once_saved_and_reused(retail_service, tmp_path, m
     assert other.llm.json_calls == [] and len(computes) == 1
 
 
-def test_analytics_of_an_older_version_is_recomputed(retail_service, monkeypatch):
+def _count_reads(service, monkeypatch) -> list:
+    names = []
+    real = service.store.read_json
+
+    def counted(dataset_id, name):
+        names.append(name)
+        return real(dataset_id, name)
+
+    monkeypatch.setattr(service.store, "read_json", counted)
+    return names
+
+
+def test_analytics_files_of_other_versions_are_never_read(retail_service, tmp_path, monkeypatch):
     service, dataset_id = retail_service
-    service.store.write_json(dataset_id, "analytics.json", {"version": ANALYTICS_VERSION - 1})
+    stale = {"version": ANALYTICS_VERSION, "narrative": "ai", "insights": [{"headline": "stale"}]}  # says it is current
+    service.store.write_json(dataset_id, f"analytics-v{ANALYTICS_VERSION + 1}.json", stale)
+    if ANALYTICS_VERSION > 1:
+        service.store.write_json(dataset_id, f"analytics-v{ANALYTICS_VERSION - 1}.json", stale)
+    (tmp_path / "bucket" / "datasets" / dataset_id / "analytics.json").write_text(json.dumps(stale))  # before versioned names
+    reads = _count_reads(service, monkeypatch)
+    computes = _count_computes(monkeypatch)
+    result = service.analytics(dataset_id)
+    assert result["version"] == ANALYTICS_VERSION and result["insights"] != stale["insights"]
+    assert len(computes) == 1 and set(reads) == {f"analytics-v{ANALYTICS_VERSION}.json"}
+
+
+def test_a_saved_file_that_is_not_its_version_is_recomputed(retail_service, monkeypatch):
+    service, dataset_id = retail_service
+    service.store.write_json(dataset_id, f"analytics-v{ANALYTICS_VERSION}.json", {"version": ANALYTICS_VERSION - 1})
     computes = _count_computes(monkeypatch)
     assert service.analytics(dataset_id)["version"] == ANALYTICS_VERSION
     assert len(computes) == 1
+
+
+def test_a_new_analytics_version_is_computed_and_saved_under_its_own_name(retail_service, tmp_path, monkeypatch):
+    service, dataset_id = retail_service
+    folder = tmp_path / "bucket" / "datasets" / dataset_id
+    computes = _count_computes(monkeypatch)
+    first = service.analytics(dataset_id)
+    assert (folder / f"analytics-v{ANALYTICS_VERSION}.json").is_file()
+    monkeypatch.setattr(service_module, "ANALYTICS_VERSION", ANALYTICS_VERSION + 1)  # a release with new analytics
+    reads = _count_reads(service, monkeypatch)
+    second = service.analytics(dataset_id)
+    assert second["version"] == ANALYTICS_VERSION + 1 and first["version"] == ANALYTICS_VERSION
+    assert len(computes) == 2 and reads == [f"analytics-v{ANALYTICS_VERSION + 1}.json"] * 2  # before and under the lock
+    assert json.loads((folder / f"analytics-v{ANALYTICS_VERSION + 1}.json").read_text())["version"] == ANALYTICS_VERSION + 1
+    assert json.loads((folder / f"analytics-v{ANALYTICS_VERSION}.json").read_text()) == first  # left alone
+    assert service.analytics(dataset_id) == second and len(computes) == 2
+
+
+def test_concurrent_first_views_wait_for_one_computation_and_one_ai_call(retail_service, monkeypatch):
+    service, dataset_id = retail_service
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowNarrator(EchoNarrator):
+        def generate_json(self, system, prompt, schema):
+            entered.set()
+            assert release.wait(10)
+            return super().generate_json(system, prompt, schema)
+
+    service.llm = llm = SlowNarrator()
+    computes = _count_computes(monkeypatch)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(service.analytics(dataset_id))) for _ in range(3)]
+    threads[0].start()
+    assert entered.wait(10)  # the first request is asking Gemini, holding the dataset's lock
+    for t in threads[1:]:
+        t.start()
+    deadline = _time.monotonic() + 10
+    while service._analytics_locks._locks[dataset_id][1] < 3:  # the others wait on that lock
+        assert _time.monotonic() < deadline
+        _time.sleep(0.01)
+    release.set()
+    for t in threads:
+        t.join(10)
+    assert len(results) == 3 and all(r == results[0] for r in results) and results[0]["narrative"] == "ai"
+    assert len(llm.json_calls) == 1 and len(computes) == 1
 
 
 def test_analytics_without_ai_uses_rule_wording_and_is_saved(retail_service):
     service, dataset_id = retail_service
     result = service.analytics(dataset_id)
     assert result["narrative"] == "rules" and len(result["insights"]) >= 3
-    assert service.store.read_json(dataset_id, "analytics.json") == result
+    assert service.store.read_json(dataset_id, f"analytics-v{ANALYTICS_VERSION}.json") == result
 
 
 def test_analytics_when_the_ai_fails_is_not_saved_but_kept_for_a_while(retail_service, monkeypatch):
@@ -131,7 +204,7 @@ def test_analytics_when_the_ai_fails_is_not_saved_but_kept_for_a_while(retail_se
     service.llm = llm = EchoNarrator(fail=LLMError("down"))
     result = service.analytics(dataset_id)
     assert result["narrative"] == "rules"
-    assert service.store.read_json(dataset_id, "analytics.json") is None
+    assert service.store.read_json(dataset_id, f"analytics-v{ANALYTICS_VERSION}.json") is None
     assert service.analytics(dataset_id) is result and len(llm.json_calls) == 1
     monkeypatch.setattr(service_module, "ANALYTICS_RETRY_S", -1)  # the retry window has passed
     llm.fail = None

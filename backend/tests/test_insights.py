@@ -281,7 +281,7 @@ def test_trend_insight_uses_words_and_formatted_numbers(monthly):
     fact = next(f for f in facts if f.kind == "trend" and "revenue" in f.headline and f.headline.endswith("Nov 2023"))
     assert fact.headline.endswith("fell 51.6% in Nov 2023")
     assert "620 in Oct 2023 to 300 in Nov 2023" in fact.detail
-    assert "A accounts for 78.1% of the drop" in fact.detail
+    assert "By region, A accounts for 78.1% of the drop" in fact.detail
     assert fact.sentiment == "negative"
 
 
@@ -314,8 +314,8 @@ def test_formatting():
 def _facts():
     return [
         Fact("f1", "trend", "trends", 0.5, "Revenue fell 18% in Nov 2024", "Revenue went from $120,400 in Oct 2024 to $98,700 in Nov 2024.", "negative"),
-        Fact("f2", "concentration", "breakdowns", 0.6, "Electronics makes up 31% of revenue", "By category: the top 3 of 12 make up 62% of revenue.", "neutral"),
-        Fact("f3", "gap", "gaps", 0.2, "Average salary is 13.9% higher in Engineering", "Average salary is $104,071 in Engineering (14 rows), against $91,360 overall.", "neutral"),
+        Fact("f2", "concentration", "breakdowns", 0.6, "Category: Electronics makes up 31% of revenue", "By category: the top 3 of 12 make up 62% of revenue.", "neutral"),
+        Fact("f3", "gap", "gaps", 0.2, "Department: average salary is 13.9% higher for Engineering than overall", "Average salary is $104,071 in Engineering (14 rows), against $91,360 overall.", "neutral"),
         Fact("f4", "correlation", "correlations", 0.8, "Discount and quantity tend to rise together (r = 0.82)", "Across 980 rows.", "neutral"),
     ]
 
@@ -393,6 +393,24 @@ def test_a_daily_series_is_trended_in_full(tmp_path):
     assert any(x["measure"]["agg"] == "sum" for x in t)
 
 
+def test_headlines_name_the_dimension_of_a_value(monthly, tmp_path):
+    _, facts = _analyse(monthly)
+    drivers = [f for f in facts if f.kind == "driver"]
+    assert drivers and all(f.headline.startswith("Region: ") for f in drivers)
+    assert drivers[0].headline == "Region: A drove 78.1% of the drop in total revenue"
+    _, facts = _analyse(_load(tmp_path, {"staff": _salaries()}))
+    gap = next(f for f in facts if f.kind == "gap")
+    assert gap.headline == "Department: average salary is 30% lower for Sales than overall"
+    assert gap.detail.startswith("Average salary is 80 for Sales (6 rows)")
+
+
+def test_narrate_is_told_to_name_the_dimension_of_a_value():
+    llm = _ai(*[([f"f{i}"], "x", "y", "neutral") for i in range(1, 5)])
+    narrate(llm, _facts(), {"title": "Shop", "domain": "Retail"})
+    system = llm.json_calls[0][0]
+    assert "dimension" in system and "Attrition risk: Low" in system
+
+
 def test_driver_beyond_the_total_change_is_not_told_as_a_share(monthly):
     """A value that moved more than the total (others offset it) gets no 'drove 240%' sentence."""
     result, facts = _analyse(monthly)
@@ -407,12 +425,12 @@ def test_mirrored_dimensions_give_one_fact(tmp_path):
     frame["site"] = frame["department"].map({"Eng": "S1", "Sales": "S2", "Ops": "S3", "HR": "S4"})  # same split
     result, facts = _analyse(_load(tmp_path, {"staff": frame}))
     assert len({g["dimension"]["ref"] for g in result["gaps"]}) == 2  # both shown in the section
-    assert len([f for f in facts if f.kind == "gap" and "Average salary" in f.headline]) == 1
+    assert len([f for f in facts if f.kind == "gap" and "average salary" in f.headline]) == 1
 
 
 def test_three_value_concentration_lists_the_values(tmp_path):
     frame = pd.DataFrame({"orderId": [f"O{i}" for i in range(10)], "store": ["A"] * 6 + ["B"] * 3 + ["C"], "amount": [10] * 10})
     _, facts = _analyse(_load(tmp_path, {"sales": frame}))
     fact = next(f for f in facts if f.kind == "concentration" and "total amount" in f.headline)
-    assert fact.headline == "A makes up 60% of total amount"
+    assert fact.headline == "Store: A makes up 60% of total amount"
     assert fact.detail == "By store: A 60%, B 30%, C 10%."

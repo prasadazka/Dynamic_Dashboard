@@ -42,7 +42,7 @@ from .query import Filter, GroupBy, Measure, Query, QueryError, Sort, compile_qu
 
 log = logging.getLogger(__name__)
 
-ANALYTICS_VERSION = 1
+ANALYTICS_VERSION = 2  # bump when the analytics or their wording change: saved results are recomputed
 MAX_MEASURES = 4
 MAX_DIMENSIONS = 5
 MAX_POINTS = MAX_LINE_PERIODS  # most recent periods of a trend
@@ -851,7 +851,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
             if d:
                 lead = max(d["items"], key=lambda i: i["share"])
                 if lead["share"] <= 1:  # beyond 100% other values moved the other way: not one cause
-                    detail += f" {lead['value']} accounts for {fmt_pct(lead['share'])} of the {'rise' if word == 'rose' else 'drop'}."
+                    detail += f" By {_mid(d['dimension']['label'])}, {lead['value']} accounts for {fmt_pct(lead['share'])} of the {'rise' if word == 'rose' else 'drop'}."
             add("trend", abs(c["pct"]), f"{_sentence(km.label)} {word} {_change_words(fmt, cur, c['from'], c['to'], c['pct'])} {_in_period(c['to_period'], grain)}", detail, _sentiment(c["to"] - c["from"], km.polarity))
         o = t["overall"]
         if o and o["pct"] and len([p for p in t["points"] if p["value"] is not None]) >= 4 and all(counts[index[p]] >= MIN_PERIOD_ROWS for p in (o["from_period"], o["to_period"])):
@@ -883,7 +883,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         pct = trend["change"]["pct"]
         rise = d["total_change"] > 0
         p1, p2 = _the_period(d["from_period"], grain), _the_period(d["to_period"], grain)
-        headline = f"{lead['value']} drove {fmt_pct(lead['share'])} of the {'rise' if rise else 'drop'} in {_mid(km.label)}"
+        headline = f"{_sentence(d['dimension']['label'])}: {lead['value']} drove {fmt_pct(lead['share'])} of the {'rise' if rise else 'drop'} in {_mid(km.label)}"
         detail = (
             f"By {_mid(d['dimension']['label'])}, {_mid(km.label)} changed by {fmt_value(d['total_change'], fmt, cur)} from {p1} to {p2}; "
             f"{lead['value']} went from {fmt_value(lead['from'], fmt, cur)} to {fmt_value(lead['to'], fmt, cur)}."
@@ -895,7 +895,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         if n < 3 or top["value"] == "(blank)" or b["top_share"]["top1"] < max(1.5 / n, 0.2):
             continue
         label, dim = _mid(b["measure"]["label"]), _mid(b["dimension"]["label"])
-        headline = f"{top['value']} makes up {fmt_pct(b['top_share']['top1'])} of {label}"
+        headline = f"{_sentence(b['dimension']['label'])}: {top['value']} makes up {fmt_pct(b['top_share']['top1'])} of {label}"
         if n > 3:
             detail = f"By {dim}, the top 3 of {n} make up {fmt_pct(b['top_share']['top3'])} of {label}"
             detail += f", and {b['pareto_n']} of {n} make up 80%." if 3 < b["pareto_n"] < n else "."
@@ -912,7 +912,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         points = abs(side["avg"] - g["overall"])
         size = f"{_trim(f'{points:,.1f}')} points" if fmt == "percent" else fmt_pct(side["diff_pct"])
         label = _sentence(gm.label)
-        headline = f"{label} is {size} {word} for {side['value']} than overall"
+        headline = f"{_sentence(g['dimension']['label'])}: {_mid(gm.label)} is {size} {word} for {side['value']} than overall"
         detail = (
             f"{label} is {fmt_value(side['avg'], fmt, cur)} for {side['value']} ({side['n']} rows) and {fmt_value(other['avg'], fmt, cur)} "
             f"for {other['value']} ({other['n']} rows), against {fmt_value(g['overall'], fmt, cur)} overall, by {_mid(g['dimension']['label'])}."
@@ -1066,6 +1066,7 @@ Rules:
 - Write 5 to 8 insights for a business reader, the most important first. Each cites the facts it is based on in fact_ids (one or more).
 - headline: at most 90 characters. detail: at most 240 characters, one or two sentences.
 - Use only numbers that appear in the cited facts, written the same way (you may drop a currency symbol or write 120,400 as 120.4k). Never compute new numbers: no sums, differences, ratios or rounding.
+- Whenever you name a value of a dimension (a category such as Low, email or North), also name its dimension, as the facts do: "Attrition risk: Low makes up 58% of records", "Low attrition risk", "the email channel". Never leave a bare value whose meaning the reader has to guess.
 - Say only what the facts show. Give no advice or recommendations, and do not guess at reasons.
 - A correlation means two figures move together, never that one causes the other.
 - sentiment: positive or negative only for clearly good or bad news for the business, otherwise neutral.
