@@ -9,6 +9,8 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
+from backend.datasets.llm import THINKING_LEVELS
+
 BACKEND_DIR = Path(__file__).resolve().parent
 load_dotenv(BACKEND_DIR / ".env")
 
@@ -49,6 +51,7 @@ class Settings:
     gemini_models: list[str]  # preferred first; later ones are fallbacks
     gcp_project: Optional[str]  # None -> the Gemini client uses the Application Default Credentials' project
     vertex_location: str
+    gemini_thinking: str  # one of THINKING_LEVELS; "default" = no thinking config (the model's own default)
     max_upload_mb: int
     max_sheets: int
     max_rows: int
@@ -76,6 +79,7 @@ class Settings:
             gemini_models=_list("GEMINI_MODELS", "gemini-4-argon,gemini-3.8-flash"),
             gcp_project=os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() or None,
             vertex_location=os.environ.get("VERTEX_LOCATION", "global"),  # newer Gemini models are served from "global" only
+            gemini_thinking=os.environ.get("GEMINI_THINKING", "default").strip().lower(),
             max_upload_mb=_int("MAX_UPLOAD_MB", 30),
             max_sheets=_int("MAX_SHEETS", 30),
             max_rows=_int("MAX_ROWS", 500_000),
@@ -106,3 +110,5 @@ class Settings:
             raise RuntimeError("MAX_PENDING_UPLOADS must be >= MAX_CONCURRENT_UPLOADS (it counts the uploads being processed too).")
         if self.upload_queue_wait_s < 0:
             raise RuntimeError("UPLOAD_QUEUE_WAIT_S must be >= 0.")
+        if self.gemini_thinking not in THINKING_LEVELS:
+            raise RuntimeError(f"GEMINI_THINKING must be one of: {', '.join(THINKING_LEVELS)}.")

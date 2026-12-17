@@ -30,11 +30,13 @@ class FakeModels:
         return outcome
 
 
-def make(outcomes) -> GeminiLLM:
+def make(outcomes, thinking="default") -> GeminiLLM:
     gemini = GeminiLLM.__new__(GeminiLLM)  # skip __init__: no real client or credentials
     gemini._types = types
     gemini.models = ["test-model"]
     gemini.timeout_s = 60
+    gemini.thinking = thinking
+    gemini._no_thinking = frozenset()
     gemini._lock = threading.Lock()
     gemini.client = type("Client", (), {"models": FakeModels(outcomes)})()
     return gemini
@@ -307,6 +309,67 @@ def test_make_llm_passes_the_timeout(monkeypatch):
     assert llm_module.make_llm(["m"], "proj", "global", timeout_s=20) == "client"
     assert llm_module.make_llm(["m"], "proj", "global") == "client"
     assert [kw["timeout_s"] for kw in seen] == [20, 60]
+    assert [kw["thinking"] for kw in seen] == ["default", "default"]
+    llm_module.make_llm(["m"], "proj", "global", thinking="low")
+    assert seen[-1]["thinking"] == "low"
+
+
+# --- thinking level ------------------------------------------------------------------
+
+
+def thinking_error():
+    return errors.APIError(400, {"error": {"code": 400, "message": "Thinking level is unsupported: THINKING_LEVEL_MINIMAL", "status": "INVALID_ARGUMENT"}})
+
+
+def test_default_thinking_sends_no_thinking_config():
+    gemini = make([text_response('{"a": 1}'), tool_response("run_sql", {"sql": "SELECT 1"})])
+    gemini.generate_json("s", "p", {})
+    gemini.chat_step("s", [{"role": "user", "text": "q"}], TOOLS)
+    assert [c["config"].thinking_config for c in gemini.client.models.calls] == [None, None]
+
+
+@pytest.mark.parametrize("level", ["minimal", "low", "medium", "high"])
+def test_thinking_level_is_sent_on_json_and_chat_calls(level):
+    gemini = make([text_response('{"a": 1}'), tool_response("run_sql", {"sql": "SELECT 1"})], thinking=level)
+    assert gemini.generate_json("s", "p", {}) == {"a": 1}
+    gemini.chat_step("s", [{"role": "user", "text": "q"}], TOOLS)
+    for call in gemini.client.models.calls:
+        assert call["config"].thinking_config.thinking_level == level.upper()
+        assert call["config"].thinking_config.thinking_budget is None
+
+
+def test_a_model_that_rejects_the_level_is_called_without_it_and_logged_once(caplog):
+    outcomes = [thinking_error(), text_response('{"a": 1}'), text_response('{"a": 2}')]
+    gemini = make(outcomes, thinking="minimal")
+    with caplog.at_level(logging.WARNING, logger=llm_module.__name__):
+        assert gemini.generate_json("s", "p", {}) == {"a": 1}
+        assert gemini.generate_json("s", "p", {}) == {"a": 2}
+    configs = [c["config"].thinking_config for c in gemini.client.models.calls]
+    assert configs[0].thinking_level == "MINIMAL" and configs[1:] == [None, None]
+    assert [c["model"] for c in gemini.client.models.calls] == ["test-model"] * 3
+    assert len([r for r in caplog.records if "rejects thinking level" in r.getMessage()]) == 1
+
+
+def test_the_fallback_is_per_model():
+    gemini = make([thinking_error(), text_response('{"a": 1}'), text_response('{"a": 2}')], thinking="minimal")
+    gemini.models = ["old", "new"]
+    gemini.generate_json("s", "p", {})
+    gemini.models = ["new"]  # e.g. "old" was dropped later
+    gemini.generate_json("s", "p", {})
+    calls = gemini.client.models.calls
+    assert [(c["model"], c["config"].thinking_config is None) for c in calls] == [("old", False), ("old", True), ("new", False)]
+
+
+def test_other_400s_are_not_mistaken_for_a_thinking_rejection():
+    gemini = make([api_error(400)], thinking="low")
+    with pytest.raises(LLMError, match="400"):
+        gemini.generate_json("s", "p", {})
+    assert len(gemini.client.models.calls) == 1 and gemini._no_thinking == frozenset()
+
+
+def test_unknown_thinking_level_is_refused():
+    with pytest.raises(ValueError, match="thinking level"):
+        GeminiLLM(["m"], "proj", "global", thinking="extreme")
 
 
 # --- the FakeLLM test double -----------------------------------------------------------

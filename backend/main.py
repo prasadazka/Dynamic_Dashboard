@@ -86,7 +86,9 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
     settings.check()
     logging.basicConfig(level=getattr(logging, settings.log_level, logging.INFO))
     if llm is _MISSING:
-        llm = make_llm(settings.gemini_models, settings.gcp_project, settings.vertex_location, settings.ai_enabled)
+        llm = make_llm(
+            settings.gemini_models, settings.gcp_project, settings.vertex_location, settings.ai_enabled, thinking=settings.gemini_thinking
+        )
     store = store or make_store(settings.gcs_bucket or None, settings.data_dir, settings.cache_dir, settings.cache_max_mb)
 
     docs = {"docs_url": None, "redoc_url": None, "openapi_url": None} if settings.on_cloud_run else {}
