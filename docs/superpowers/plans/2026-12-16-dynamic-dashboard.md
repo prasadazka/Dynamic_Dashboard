@@ -10,6 +10,23 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-16-dynamic-dashboard-design.md`
 
+> **Post-review changes (2026-12-17).** This plan was executed task by task. Code review then changed the code in later commits, so the code on the branch is now the reference, not the code blocks below. The suite grew from 152 to 515 tests. The main changes, with each step's commits:
+> - **Links and profile** (4daabd1, 0678244): links need exact unique targets. Year, zip and phone columns get their own rules. Low-cardinality ID-like columns count as dimensions. Hint order: rating before currency.
+> - **Query and DuckDB** (5c31f72, 3dcc139): bad filter values are skipped and reported (`skipped_filters`). A date `between` includes the whole last day. Read-only connections have capped, locked resources. `compile_query(unlimited=True)`.
+> - **Gemini client** (76d2102): fallback models are tried in order with a lock. Only transient errors are retried. The deadline is the timeout × 1.5.
+> - **Chat and SQL guard** (27dcd7f, 0188ba5, 975f90b): stricter guard (scoped CTEs, no qualifiers or system functions, no range/generate_series/printf/format or recursive WITH). Query budget, deadline and payload caps. One connection per query.
+> - **Plan and execute** (3dcc139, 4d63e28, 975f90b):
+>   - Trends compare complete adjacent periods only, judged by how the data's dates are spaced.
+>   - Pies and stacked charts fold the rest into one "Other" in SQL instead of truncating. The `truncated` flag is set when rows are cut.
+>   - Percent scaling is per measure.
+>   - Charts and KPIs must share one unit. Tables may mix units and carry `formats`.
+>   - The rule-based fallback prefers dimensions with 3–12 distinct values.
+>   - The ⓘ notes use readable labels.
+> - **Ingest** (57dc8ca, d8dc523): size limits are checked before parsing. More date and number formats are recognised. Encoding and header detection is better.
+> - **API and config** (c905c6c, 4d63e28): trusted proxy hops for the client IP, upload slots and an upload rate limit, query slots (503 when busy), and size caps on requests. `Settings.check()` requires `GCS_BUCKET` on Cloud Run. New settings: `TRUSTED_PROXY_HOPS`, `MAX_CONCURRENT_UPLOADS`, `MAX_CONCURRENT_QUERIES`, `UPLOAD_PER_IP_LIMIT`, `UPLOAD_GLOBAL_LIMIT`, `CORS_ORIGINS`; `CACHE_MAX_MB` is now 256 by default.
+> - **Frontend** (b15a68e, 0188ba5, 6c8c0a7, 116914d, 199f591): no images in chat answers, filters kept in the URL, date labels that follow the chart's grain, ISO currency codes, per-column table formats, KPI labels that wrap.
+> - **Deploy** (ff7081d): `.dockerignore` also excludes nested `.env` files and `demo-retail/`. The deploy workflow drops the plan's `LOG_LEVEL`, because INFO is already the default.
+
 ---
 
 ## Before you start
