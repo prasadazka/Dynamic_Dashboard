@@ -494,3 +494,26 @@ def test_busy_query_slots_still_raise_with_a_connection_per_query(retail, monkey
     llm = FakeLLM(turns=[turn(("run_sql", {"sql": "SELECT 1"})), _final()])
     with pytest.raises(QueryBusy):
         answer_question("q", profile=retail.profile, db_path=retail.db_path, llm=llm)
+
+
+def test_followups_drop_questions_already_asked_and_repeats(retail):
+    llm = FakeLLM(turns=[turn(("final_answer", {
+        "answer": "ok",
+        "followups": ["What are the biggest categories?", "  what are the BIGGEST categories ", "Top stores?", "Top stores?!", "Monthly trend?", "Payment mix?"],
+    }))])
+    history = [{"question": "What are the biggest categories?", "answer": "Electronics."}]
+    result = answer_question("Give me an overview", profile=retail.profile, db_path=retail.db_path, llm=llm, history=history)
+    assert result.followups == ["Top stores?", "Monthly trend?", "Payment mix?"]
+
+
+def test_followups_drop_the_current_question(retail):
+    llm = FakeLLM(turns=[turn(("final_answer", {"answer": "ok", "followups": ["Give me an overview", "Top stores?"]}))])
+    result = answer_question("Give me an overview", profile=retail.profile, db_path=retail.db_path, llm=llm)
+    assert result.followups == ["Top stores?"]
+
+
+def test_system_prompt_asks_for_direct_varied_answers(retail):
+    system = build_system(retail.profile, [])
+    assert "Open with the direct answer" in system
+    assert "Don't repeat totals" in system
+    assert "Say which table(s) and time range" not in system
