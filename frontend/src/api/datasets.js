@@ -71,3 +71,21 @@ export function getDashboard(id, filters = [], { signal } = {}) {
 
 export const askQuestion = (id, { question, history, filters }, { signal } = {}) =>
   request(`/api/datasets/${encodeURIComponent(id)}/chat`, json({ question, history, filters }, signal))
+
+const filterQuery = (filters) => (filters?.length ? `filters=${encodeURIComponent(JSON.stringify(filters))}` : '')
+
+// Insights, trends, drivers, breakdowns... for the current filters (see the Analytics tab design).
+export function getAnalytics(id, filters = [], { signal } = {}) {
+  const query = filterQuery(filters)
+  return request(`/api/datasets/${encodeURIComponent(id)}/analytics${query ? `?${query}` : ''}`, { signal })
+}
+
+// The first `limit` rows (1..100) of one table: {columns, rows}.
+export function getPreview(id, table, limit = 50, { signal } = {}) {
+  const params = new URLSearchParams({ table, limit: String(Math.max(1, Math.min(100, limit))) })
+  return request(`/api/datasets/${encodeURIComponent(id)}/preview?${params}`, { signal })
+}
+
+// One structured query (backend QueryRequest): {columns, rows, more_rows, description}.
+export const runQuery = (id, query, filters = [], { signal } = {}) =>
+  request(`/api/datasets/${encodeURIComponent(id)}/query`, json({ query, filters }, signal))

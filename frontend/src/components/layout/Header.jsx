@@ -9,7 +9,8 @@ const Header = ({ toggleSidebar, isSidebarOpen }) => {
   const { chatOpen, domain, datasetId } = useSelector((state) => state.ui)
   const theme = getTheme(domain)
   const location = useLocation()
-  const onDataset = Boolean(datasetId) && location.pathname === `/d/${datasetId}`
+  // Both dataset pages (Dashboard, Analytics) have the chat panel.
+  const onDataset = Boolean(datasetId) && [`/d/${datasetId}`, `/d/${datasetId}/analytics`].includes(location.pathname)
 
   return (
     <header className="sticky top-0 z-10 flex items-center bg-white border-b border-gray-200 h-16">

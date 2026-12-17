@@ -1,6 +1,7 @@
 import { Routes, Route, Link, useParams } from 'react-router-dom'
 import Upload from './pages/Upload'
 import DatasetPage from './pages/DatasetPage'
+import AnalyticsPage from './pages/AnalyticsPage'
 import Layout from './components/layout/Layout'
 
 const NotFound = () => (
@@ -16,12 +17,18 @@ const DatasetRoute = () => {
   return <DatasetPage key={id} />
 }
 
+const AnalyticsRoute = () => {
+  const { id } = useParams()
+  return <AnalyticsPage key={id} />
+}
+
 function App() {
   return (
     <Layout>
       <Routes>
         <Route path="/" element={<Upload />} />
         <Route path="/d/:id" element={<DatasetRoute />} />
+        <Route path="/d/:id/analytics" element={<AnalyticsRoute />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </Layout>
