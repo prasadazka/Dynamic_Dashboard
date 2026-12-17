@@ -137,7 +137,7 @@ const DatasetPage = () => {
   const failed = refreshError && refreshError.key === key ? refreshError.error : null
   // Derived, so it always clears: dim only while the filters on screen differ from the ones asked for.
   const refreshing = key !== shown.key && !failed
-  const currency = (card) => card.currency || dashboard.currency || dashboard.formats?.currency || null
+  const currency = (card) => card.currency || null
   const note = (card) => filterNote(card, shown.filters, options)
 
   return (
