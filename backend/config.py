@@ -17,6 +17,10 @@ def _int(name: str, default: int) -> int:
     return int(os.environ.get(name, default))
 
 
+def _float(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
+
+
 def _bool(name: str, default: bool) -> bool:
     return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
 
@@ -25,11 +29,16 @@ def _list(name: str, default: str = "") -> list[str]:
     return [item.strip() for item in os.environ.get(name, default).split(",") if item.strip()]
 
 
-# Memory budget of one instance (Cloud Run: 2 GiB, /tmp in RAM), with the defaults below:
-#   1 upload being processed (~640 MB near MAX_UPLOAD_MB, its DuckDB build capped at 512 MB)
-# + 3 queries at once x 256 MB DuckDB memory limit (~768 MB at worst)
-# + 256 MB dataset cache in /tmp + ~250 MB Python, pandas and the app  =  ~1.9 GB.
-# Raise MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_QUERIES or CACHE_MAX_MB only with more memory.
+# Memory budget of one instance (Cloud Run: 2 GiB = 2,147 MB, /tmp in RAM), with the defaults below:
+#   1 upload in its heavy phase: reading, profiling, building DuckDB (~640 MB near MAX_UPLOAD_MB,
+#     the build capped at 512 MB; measured ~410 MB peak for a 28 MB CSV)
+# + 3 more uploads in progress (MAX_PENDING_UPLOADS - 1): receiving, waiting for the heavy slot or
+#     planning with Gemini; each holds its file bytes and then its DuckDB file in /tmp
+#     (<= 30 + 30 MB; the DuckDB file measured 7-9 MB for a 30 MB CSV)  =  ~180 MB
+# + 3 queries at once x 256 MB DuckDB memory limit (~768 MB at worst; dashboard queries of new
+#     uploads use these slots too)
+# + 256 MB dataset cache in /tmp + ~250 MB Python, pandas and the app  =  ~2.1 GB (2,094 MB).
+# Raise MAX_CONCURRENT_UPLOADS, MAX_PENDING_UPLOADS, MAX_CONCURRENT_QUERIES or CACHE_MAX_MB only with more memory.
 @dataclass(frozen=True)
 class Settings:
     gcs_bucket: str  # empty -> store datasets under data_dir (development)
@@ -50,7 +59,9 @@ class Settings:
     log_level: str
     on_cloud_run: bool  # K_SERVICE is set: production checks apply and /docs is off
     trusted_proxy_hops: int  # proxies that append to X-Forwarded-For (Cloud Run: 1; behind an external load balancer: 2)
-    max_concurrent_uploads: int  # each upload near the size limit needs ~640 MB while it is processed
+    max_concurrent_uploads: int  # uploads in the heavy phase at once; each near the size limit needs ~640 MB
+    max_pending_uploads: int  # uploads in progress at once (receiving, waiting, building, planning); more get 503 at once
+    upload_queue_wait_s: float  # how long an upload waits for a heavy slot before it gets 503
     max_concurrent_queries: int  # DuckDB queries running at once; each may use up to 256 MB
     cors_origins: list[str]  # empty -> no CORS headers (the SPA is served from the same origin)
 
@@ -76,6 +87,8 @@ class Settings:
             on_cloud_run=bool(os.environ.get("K_SERVICE")),
             trusted_proxy_hops=_int("TRUSTED_PROXY_HOPS", 1),
             max_concurrent_uploads=_int("MAX_CONCURRENT_UPLOADS", 1),
+            max_pending_uploads=_int("MAX_PENDING_UPLOADS", 4),
+            upload_queue_wait_s=_float("UPLOAD_QUEUE_WAIT_S", 60),
             max_concurrent_queries=_int("MAX_CONCURRENT_QUERIES", 3),
             cors_origins=_list("CORS_ORIGINS"),
         )
@@ -89,3 +102,7 @@ class Settings:
             )
         if self.trusted_proxy_hops < 0 or self.max_concurrent_uploads < 1 or self.max_concurrent_queries < 1:
             raise RuntimeError("TRUSTED_PROXY_HOPS must be >= 0, and MAX_CONCURRENT_UPLOADS and MAX_CONCURRENT_QUERIES >= 1.")
+        if self.max_pending_uploads < self.max_concurrent_uploads:
+            raise RuntimeError("MAX_PENDING_UPLOADS must be >= MAX_CONCURRENT_UPLOADS (it counts the uploads being processed too).")
+        if self.upload_queue_wait_s < 0:
+            raise RuntimeError("UPLOAD_QUEUE_WAIT_S must be >= 0.")

@@ -67,14 +67,19 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
     app.state.datasets = DatasetService(store, llm, max_tables=settings.max_sheets, max_rows=settings.max_rows)
     app.state.chat_limiter = RateLimiter(settings.chat_per_ip_limit, settings.chat_global_limit)
     app.state.upload_limiter = RateLimiter(settings.upload_per_ip_limit, settings.upload_global_limit)
-    app.state.upload_slots = threading.BoundedSemaphore(settings.max_concurrent_uploads)
+    app.state.pending_uploads = threading.BoundedSemaphore(settings.max_pending_uploads)  # receiving, waiting, building, planning
+    app.state.upload_slots = threading.BoundedSemaphore(settings.max_concurrent_uploads)  # the memory-heavy phase only
     configure_query_slots(settings.max_concurrent_queries)  # process-wide, like DuckDB's memory
     _add_error_handlers(app)
     app.include_router(datasets_router)
 
-    @app.get("/healthz")
-    def healthz():
+    def health():
         return {"status": "ok", "version": "2.0.0", "ai": llm is not None}
+
+    # Cloud Run reserves /healthz (Google answers it, the app never sees it): check the deployed
+    # service at /api/health. /healthz stays for local use.
+    app.get("/api/health")(health)
+    app.get("/healthz")(health)
 
     # The SPA catch-all is registered last so /api/* and /healthz win.
     # (A root StaticFiles mount would intercept them.)

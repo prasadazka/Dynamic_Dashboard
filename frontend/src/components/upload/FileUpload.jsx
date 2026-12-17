@@ -17,6 +17,7 @@ const FileUpload = () => {
   const [error, setError] = useState(null)
   const [notice, setNotice] = useState(null)
   const inputRef = useRef(null)
+  const submitting = useRef(false) // blocks a second request before the disabled state renders
   const navigate = useNavigate()
   const busy = stage !== null
 
@@ -57,33 +58,36 @@ const FileUpload = () => {
   }
 
   const handleDrag = (e) => {
-    e.preventDefault()
+    e.preventDefault() // also while busy: a dropped file must not make the browser leave the page
     e.stopPropagation()
-    setDragActive(e.type === 'dragenter' || e.type === 'dragover')
+    setDragActive(!busy && (e.type === 'dragenter' || e.type === 'dragover'))
   }
 
   const handleDrop = (e) => {
     handleDrag(e)
     setDragActive(false)
-    addFiles(e.dataTransfer.files)
+    if (!busy) addFiles(e.dataTransfer.files)
   }
 
   const totalMb = files.reduce((sum, f) => sum + f.size, 0) / (1024 * 1024)
 
   const handleSubmit = async () => {
-    if (!files.length) return
+    if (!files.length || submitting.current) return
     if (totalMb > MAX_MB) {
       setError(`The files add up to ${totalMb.toFixed(1)} MB. The limit is ${MAX_MB} MB per upload.`)
       return
     }
     setError(null)
     setStage(0)
+    submitting.current = true
     try {
       const dataset = await uploadDataset(files)
       navigate(`/d/${dataset.id}`)
     } catch (err) {
       setError(err.message)
       setStage(null)
+    } finally {
+      submitting.current = false
     }
   }
 
@@ -126,7 +130,7 @@ const FileUpload = () => {
         aria-describedby="upload-hint"
         className={`border-2 border-dashed rounded-lg p-10 text-center cursor-pointer transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-primary-300 focus-visible:border-primary-600 ${
           dragActive ? 'border-primary-500 bg-primary-50' : 'border-gray-300 hover:border-primary-400'
-        } ${busy ? 'opacity-50 pointer-events-none' : ''}`}
+        } ${busy ? 'opacity-50 cursor-not-allowed' : ''}`}
         onDragEnter={handleDrag}
         onDragOver={handleDrag}
         onDragLeave={handleDrag}
@@ -191,6 +195,11 @@ const FileUpload = () => {
               `Build dashboard from ${files.length} file${files.length > 1 ? 's' : ''}`
             )}
           </button>
+          {busy && (
+            <p role="status" className="mt-2 text-sm text-gray-500 text-center">
+              This can take up to a minute. Please keep this page open.
+            </p>
+          )}
         </div>
       )}
     </div>
