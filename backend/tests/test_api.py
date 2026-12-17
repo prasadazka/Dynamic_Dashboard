@@ -626,6 +626,18 @@ def test_upload_queue_settings_from_env_and_checks(monkeypatch):
     dataclasses.replace(s, gcs_bucket="b", max_concurrent_uploads=2, max_pending_uploads=2, upload_queue_wait_s=0).check()
 
 
+def test_gemini_thinking_setting(monkeypatch):
+    monkeypatch.delenv("GEMINI_THINKING", raising=False)
+    assert Settings.from_env().gemini_thinking == "low"
+    monkeypatch.setenv("GEMINI_THINKING", " Default ")
+    s = Settings.from_env()
+    assert s.gemini_thinking == "default"
+    for level in ("default", "minimal", "low", "medium", "high"):
+        dataclasses.replace(s, gcs_bucket="b", gemini_thinking=level).check()
+    with pytest.raises(RuntimeError, match="GEMINI_THINKING"):
+        dataclasses.replace(s, gcs_bucket="b", gemini_thinking="max").check()
+
+
 # ---------- analytics and preview ----------
 def test_analytics_endpoint(make_client):
     client = make_client()

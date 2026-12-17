@@ -79,7 +79,7 @@ class Settings:
             gemini_models=_list("GEMINI_MODELS", "gemini-4-argon,gemini-3.8-flash"),
             gcp_project=os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() or None,
             vertex_location=os.environ.get("VERTEX_LOCATION", "global"),  # newer Gemini models are served from "global" only
-            gemini_thinking=os.environ.get("GEMINI_THINKING", "default").strip().lower(),
+            gemini_thinking=os.environ.get("GEMINI_THINKING", "low").strip().lower(),  # measured: see docs/gcp_deploy.md
             max_upload_mb=_int("MAX_UPLOAD_MB", 30),
             max_sheets=_int("MAX_SHEETS", 30),
             max_rows=_int("MAX_ROWS", 500_000),
