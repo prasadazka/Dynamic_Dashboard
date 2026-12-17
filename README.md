@@ -69,6 +69,7 @@ The Cloud Run values are in `docs/gcp_deploy.md`.
 | `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` | Preferred model first; one that returns 403 or 404 is skipped |
 | `GOOGLE_CLOUD_PROJECT` | unset | Vertex AI project. Unset: the credentials' project |
 | `VERTEX_LOCATION` | `global` | Gemini 3.x and 4 models are served from `global` only |
+| `GEMINI_THINKING` | `low` | Gemini thinking level: `default` (the model's own), `minimal`, `low`, `medium` or `high`. A model that rejects the level is called without one (logged once). Measurements in `docs/gcp_deploy.md` |
 | `MAX_UPLOAD_MB` | `30` | Upload size limit |
 | `MAX_SHEETS` | `30` | Tables (CSV files plus Excel sheets) per upload |
 | `MAX_ROWS` | `500000` | Rows per table |

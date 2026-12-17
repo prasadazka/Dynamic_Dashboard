@@ -11,6 +11,8 @@ import duckdb
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.api.datasets import router as datasets_router
 from backend.config import Settings
@@ -23,6 +25,36 @@ from backend.datasets.store import DatasetStore, make_store
 _MISSING: Any = object()
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend_dist"
 log = logging.getLogger(__name__)
+
+# Vite names files under /assets/ by content hash: a changed file gets a new name, so browsers
+# may keep them for good. index.html (and the SPA fallback) must be revalidated on every visit so
+# a deploy reaches users at once; FileResponse sends ETag and Last-Modified for that.
+ASSET_CACHE = "public, max-age=31536000, immutable"
+PAGE_CACHE = "no-cache"
+API_CACHE = "no-store"  # dataset metadata, dashboards and answers: never kept by browsers or proxies
+
+
+class NoStoreAPI:
+    """Adds Cache-Control: no-store to /api/ and /healthz responses that set no Cache-Control."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if not (path == "/api" or path.startswith("/api/") or path == "/healthz"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                if not any(name.lower() == b"cache-control" for name, _ in headers):
+                    headers.append((b"cache-control", API_CACHE.encode()))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_no_store)
 
 
 def _add_error_handlers(app: FastAPI) -> None:
@@ -54,7 +86,9 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
     settings.check()
     logging.basicConfig(level=getattr(logging, settings.log_level, logging.INFO))
     if llm is _MISSING:
-        llm = make_llm(settings.gemini_models, settings.gcp_project, settings.vertex_location, settings.ai_enabled)
+        llm = make_llm(
+            settings.gemini_models, settings.gcp_project, settings.vertex_location, settings.ai_enabled, thinking=settings.gemini_thinking
+        )
     store = store or make_store(settings.gcs_bucket or None, settings.data_dir, settings.cache_dir, settings.cache_max_mb)
 
     docs = {"docs_url": None, "redoc_url": None, "openapi_url": None} if settings.on_cloud_run else {}
@@ -63,6 +97,11 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
     )
     if settings.cors_origins:  # the SPA is same-origin (and proxied by Vite in development): no CORS by default
         app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+    # Compress responses of 1 KB or more (the JS bundle, the CSS, dashboard and analytics JSON) for
+    # clients that accept gzip. Request bodies (uploads) are not touched. Level 6: nearly the size
+    # of level 9 at a fraction of the CPU; hashed assets are then cached by the browser for good.
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
+    app.add_middleware(NoStoreAPI)
     app.state.settings = settings
     app.state.datasets = DatasetService(store, llm, max_tables=settings.max_sheets, max_rows=settings.max_rows)
     app.state.chat_limiter = RateLimiter(settings.chat_per_ip_limit, settings.chat_global_limit)
@@ -86,6 +125,7 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
     dist = FRONTEND_DIST.resolve()
     if dist.is_dir():
         index = dist / "index.html"
+        assets = dist / "assets"
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa(full_path: str):
@@ -94,11 +134,12 @@ def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, stor
             if full_path and not any(bad in full_path for bad in ("..", ":", "\\", "\0")):
                 try:
                     candidate = (dist / full_path).resolve()
-                    if candidate.is_relative_to(dist) and candidate.is_file():
-                        return FileResponse(candidate)
+                    if candidate.is_relative_to(dist) and candidate.is_file() and candidate != index:
+                        hashed = candidate.is_relative_to(assets)
+                        return FileResponse(candidate, headers={"Cache-Control": ASSET_CACHE if hashed else PAGE_CACHE})
                 except (OSError, ValueError):  # NUL bytes, names too long, ...
                     pass
-            return FileResponse(index)
+            return FileResponse(index, headers={"Cache-Control": PAGE_CACHE})
 
     return app
 

@@ -2,7 +2,7 @@ import { useSelector } from 'react-redux'
 import { Link, useLocation } from 'react-router-dom'
 import { FiBarChart2, FiHome, FiUpload } from 'react-icons/fi'
 import { getTheme, gradientCss } from '../../utils/domainTheme'
-import { datasetPaths, filterSearch } from '../dataset/DatasetShell'
+import { datasetPaths, filterSearch } from '../../utils/datasetPaths'
 
 // wide (md and up): a rail that expands in place. Narrow: an overlay drawer, inert while closed.
 const Sidebar = ({ isOpen, wide = true }) => {

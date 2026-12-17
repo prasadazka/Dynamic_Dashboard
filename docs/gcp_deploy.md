@@ -83,6 +83,7 @@ above uses the default on Cloud Run.
 | `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` | Preferred model first. A model that returns 403 or 404 is skipped for the life of the process |
 | `GOOGLE_CLOUD_PROJECT` | unset | Vertex AI project. Unset: the project of the Application Default Credentials |
 | `VERTEX_LOCATION` | `global` | Gemini 3.x and 4 models are served from `global` only (`us-central1` returns 404) |
+| `GEMINI_THINKING` | `low` | Gemini thinking level for planning, analytics narration and chat: `default` (no thinking config: the model's own default), `minimal`, `low`, `medium` or `high`. A model that rejects the level (400) is called without a thinking config from then on, logged once. See "Thinking level" below |
 | `MAX_UPLOAD_MB` | `30` | Upload size limit (Cloud Run's request limit is 32 MB) |
 | `MAX_SHEETS` | `30` | Tables (CSV files plus Excel sheets) per upload |
 | `MAX_ROWS` | `500000` | Rows per table (CSV file or Excel sheet) |
@@ -113,6 +114,29 @@ models return 404 in `us-central1`). On 2026-12-16 the live chat eval scored 38/
 `gemini-4-neon` returned 403: it needs a billing tier this project lacks. To change
 models, edit `GEMINI_MODELS` in `deploy.yml` (and the default in `backend/config.py`
 and `backend/.env.example`) and re-run the chat eval (see `README.md`).
+
+### Thinking level
+
+`GEMINI_THINKING` (default `low`) sets `ThinkingConfig(thinking_level=...)` on every Gemini
+call. Both current models reject `minimal` (400 "Thinking level is unsupported"): it then
+behaves as `default`. Measured on 2026-12-17 with the live chat eval (38 questions, 3 at a
+time), one upload of `sample_data/retail_sales_data.csv` (planning) and its first
+`/analytics` request (narration). Vertex latency varied a lot that day, so the two rounds
+were run in opposite orders:
+
+| Level | Round | Eval passed | Avg s per answer | Upload s | Analytics s |
+|---|---|---|---|---|---|
+| `default` | 1 | 31/38 (seven Vertex 504s/timeouts) | 88.3 | 23.4 | 13.6 |
+| `low` | 1 | 38/38 | 31.5 | 30.4 | 21.5 |
+| `minimal` (falls back to default) | 1 | 38/38 | 22.4 | 28.4 | 16.8 |
+| `medium` | 1 | 38/38 | 20.6 | 24.0 | 14.1 |
+| `low` | 2 | 38/38 | **14.6** | 23.1 | 15.5 |
+| `default` | 2 | 38/38 | 22.3 | 25.0 | 16.6 |
+| `medium` | 2 | 38/38 | 21.6 | 23.4 | 17.5 |
+| `low`, `--runs 3` | 3 | 38/38, 38/38, 38/38 | 23.2, 26.6, 39.3 | 23.1 | 13.0 |
+
+Within a round `low` answered chat about a third faster than `default`; planning and
+narration times were within the noise. Re-run the eval after changing models or levels.
 
 ## Checks after a deploy
 

@@ -13,6 +13,10 @@ log = logging.getLogger(__name__)
 _now = time.monotonic  # a module attribute so tests can move the clock
 RETRY_DELAY_S = 2
 RETRY_CODES = (429, 500, 502, 503, 504)
+# GEMINI_THINKING: "default" sends no thinking config (the model's own default); the others set
+# ThinkingConfig(thinking_level=...). A model that rejects the level (e.g. MINIMAL on models that
+# do not offer it) is then called without a thinking config.
+THINKING_LEVELS = ("default", "minimal", "low", "medium", "high")
 
 
 class LLMError(Exception):
@@ -49,18 +53,23 @@ class GeminiLLM:
     {"role": "tool", "responses": [(name, result_dict), ...]}
     """
 
-    def __init__(self, models: list[str], project: str, location: str, timeout_s: float = 60):
+    def __init__(self, models: list[str], project: str, location: str, timeout_s: float = 60, thinking: str = "default"):
         """models: preferred first. A model that is gated (403) or missing (404) is dropped
         for the life of the process and the next one is used. timeout_s bounds one request;
-        a call does not start another request after 1.5 x timeout_s."""
+        a call does not start another request after 1.5 x timeout_s. thinking: one of
+        THINKING_LEVELS; a model that rejects it is called without a thinking config from then on."""
         from google import genai
         from google.genai import types
 
         if not models:
             raise ValueError("GeminiLLM needs at least one model")
+        if thinking not in THINKING_LEVELS:
+            raise ValueError(f"Unknown thinking level {thinking!r}; use one of {', '.join(THINKING_LEVELS)}")
         self._types = types
         self.models = list(models)  # replaced whole under _lock, never mutated in place
         self.timeout_s = timeout_s
+        self.thinking = thinking
+        self._no_thinking: frozenset[str] = frozenset()  # models that rejected the level; replaced whole under _lock
         self._lock = threading.Lock()
         self.client = genai.Client(
             vertexai=True, project=project, location=location, http_options=types.HttpOptions(timeout=int(timeout_s * 1000))
@@ -75,7 +84,24 @@ class GeminiLLM:
                 log.warning("Gemini model %s unavailable; switching to %s", model, self.models[0])
             return self.models[0] != model
 
-    def _call(self, contents, config):
+    def _thinking_config(self, model: str):
+        if self.thinking == "default" or model in self._no_thinking:
+            return None
+        return self._types.ThinkingConfig(thinking_level=self.thinking.upper())
+
+    def _reject_thinking(self, model: str, e: Exception) -> bool:
+        """The model refused the thinking level: call it without one from now on (logged once)."""
+        message = str(getattr(e, "message", "") or e).lower()
+        if getattr(e, "code", None) != 400 or "thinking" not in message:
+            return False
+        with self._lock:
+            if model not in self._no_thinking:
+                self._no_thinking = self._no_thinking | {model}
+                log.warning("Gemini model %s rejects thinking level %s; calling it without one", model, self.thinking)
+        return True
+
+    def _call(self, contents, config: dict):
+        """config: GenerateContentConfig arguments; the thinking config is added per model."""
         from google.genai import errors
 
         transient, timeouts, not_configured = _error_kinds()
@@ -83,9 +109,13 @@ class GeminiLLM:
         attempt = 1
         while True:
             model = self.models[0]
+            thinking = self._thinking_config(model)
+            full = self._types.GenerateContentConfig(**config, thinking_config=thinking)
             try:
-                return self.client.models.generate_content(model=model, contents=contents, config=config)
+                return self.client.models.generate_content(model=model, contents=contents, config=full)
             except errors.APIError as e:
+                if thinking is not None and self._reject_thinking(model, e) and _now() < deadline:
+                    continue  # the same model again, without the thinking config
                 if e.code in (403, 404):
                     log.warning("Gemini model %s: %s %s", model, e.code, e.status)
                     if self._drop(model) and _now() < deadline:
@@ -120,10 +150,7 @@ class GeminiLLM:
                 raise LLMError(f"AI call failed ({type(e).__name__}).") from e
 
     def generate_json(self, system: str, prompt: str, schema: dict) -> dict:
-        t = self._types
-        config = t.GenerateContentConfig(
-            system_instruction=system, temperature=0.2, response_mime_type="application/json", response_json_schema=schema
-        )
+        config = dict(system_instruction=system, temperature=0.2, response_mime_type="application/json", response_json_schema=schema)
         response = self._call(prompt, config)
         try:
             data = json.loads(response.text)
@@ -138,7 +165,7 @@ class GeminiLLM:
         declarations = [
             t.FunctionDeclaration(name=x["name"], description=x["description"], parameters_json_schema=x["parameters"]) for x in tools
         ]
-        config = t.GenerateContentConfig(
+        config = dict(
             system_instruction=system,
             temperature=0.1,
             tools=[t.Tool(function_declarations=declarations)],
@@ -197,12 +224,12 @@ def _error_kinds() -> tuple[tuple[type[BaseException], ...], ...]:
 
 
 def make_llm(
-    models: list[str], project: str, location: str, enabled: bool = True, timeout_s: float = 60
+    models: list[str], project: str, location: str, enabled: bool = True, timeout_s: float = 60, thinking: str = "default"
 ) -> Optional[GeminiLLM]:
     if not enabled or not models:
         return None
     try:
-        return GeminiLLM(models=models, project=project, location=location, timeout_s=timeout_s)
+        return GeminiLLM(models=models, project=project, location=location, timeout_s=timeout_s, thinking=thinking)
     except Exception as e:  # missing credentials etc.: run without AI
         log.warning("Gemini disabled: %s", e)
         return None
