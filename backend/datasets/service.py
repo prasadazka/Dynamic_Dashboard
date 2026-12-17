@@ -27,15 +27,17 @@ from .store import DatasetStore, new_dataset_id
 log = logging.getLogger(__name__)
 
 
-ANALYTICS_CACHE_SIZE = 64  # filtered analytics kept in memory (and unfiltered ones not saved)
+ANALYTICS_CACHE_SIZE = 64  # analytics kept in memory: filtered ones, and unfiltered ones (saved or not)
 ANALYTICS_RETRY_S = 600  # an unfiltered result saved without AI wording (the AI failed) is retried after this
 MAX_PREVIEW_ROWS = 100
+MAX_PREVIEW_CHARS = 200  # a longer text cell is cut in the preview
 
 
-def analytics_file() -> str:
-    """Where this version's unfiltered analytics are saved. Saved files are never replaced (Cloud
-    Storage writes are create-only), so each ANALYTICS_VERSION has its own file and a bump recomputes."""
-    return f"analytics-v{ANALYTICS_VERSION}.json"
+def analytics_file(narrative: str) -> str:
+    """Where this version's unfiltered analytics are saved, worded by "ai" or by "rules". Saved files
+    are never replaced (Cloud Storage writes are create-only), so each ANALYTICS_VERSION and narrative
+    has its own file: a bump recomputes, and a result saved while the AI was off is not served once it is on."""
+    return f"analytics-v{ANALYTICS_VERSION}-{narrative}.json"
 
 
 class ChatUnavailable(Exception):
@@ -57,6 +59,7 @@ def _public_column(c) -> dict[str, Any]:
         "distinct": c.distinct,
         "min": c.min,
         "max": c.max,
+        "currency": c.currency,
         "top_values": c.top_values[:5],  # [{value, count}]
     }
 
@@ -96,7 +99,7 @@ class DatasetService:
         self.llm = llm
         self.max_tables = max_tables
         self.max_rows = max_rows
-        self._analytics_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._analytics_cache: OrderedDict[tuple[str, str], tuple[float, bool, dict[str, Any]]] = OrderedDict()  # (added, retry, result)
         self._analytics_cache_lock = threading.Lock()
         self._analytics_locks = _KeyLocks()
 
@@ -178,8 +181,9 @@ class DatasetService:
 
     # ---------- analytics ----------
     def analytics(self, dataset_id: str, filters: list[Filter] | tuple = ()) -> dict[str, Any]:
-        """The Analytics tab. Unfiltered: computed on first view, worded by Gemini if configured,
-        saved as analytics-v{ANALYTICS_VERSION}.json. Filtered: rule-based wording, kept in an in-memory LRU."""
+        """The Analytics tab. Unfiltered: computed on first view, worded by Gemini if configured, saved as
+        analytics-v{ANALYTICS_VERSION}-{ai|rules}.json (with an AI only -ai is read and written, without
+        one only -rules). Filtered: rule-based wording. Both are kept in an in-memory LRU, checked first."""
         filters = list(filters)
         if filters:
             key = (dataset_id, json.dumps([f.model_dump(mode="json") for f in filters], sort_keys=True, default=str))
@@ -189,28 +193,33 @@ class DatasetService:
                 cached = self._compute_analytics(dataset_id, meta, filters, narrated=False)
                 self._cache_analytics(key, cached)
             return cached
-        saved = self._saved_analytics(dataset_id)
-        if saved is not None:
-            return saved
-        with self._analytics_locks(dataset_id):  # concurrent first views compute (and ask Gemini) once
-            saved = self._saved_analytics(dataset_id)
-            if saved is not None:
-                return saved
-            key = (dataset_id, "")
-            cached = self._cached_analytics(key, max_age=ANALYTICS_RETRY_S)
-            if cached is not None:
-                return cached
-            meta = self.store.meta(dataset_id)
-            result = self._compute_analytics(dataset_id, meta, [], narrated=self.llm is not None)
-            if result["narrative"] == "ai" or self.llm is None:
-                self.store.write_json(dataset_id, analytics_file(), result)
-            else:  # the AI failed: serve the rule-based result for a while, then try again
-                self._cache_analytics(key, result)
-            return result
+        mode = "ai" if self.llm is not None else "rules"
+        key = (dataset_id, f"v{ANALYTICS_VERSION}-{mode}")
+        cached = self._cached_analytics(key)
+        if cached is not None:
+            return cached
+        saved = self._saved_analytics(dataset_id, mode)
+        if saved is None:
+            with self._analytics_locks(dataset_id):  # concurrent first views compute (and ask Gemini) once
+                cached = self._cached_analytics(key)
+                if cached is not None:
+                    return cached
+                saved = self._saved_analytics(dataset_id, mode)
+                if saved is None:
+                    meta = self.store.meta(dataset_id)
+                    result = self._compute_analytics(dataset_id, meta, [], narrated=self.llm is not None)
+                    if result["narrative"] == mode:
+                        self.store.write_json(dataset_id, analytics_file(mode), result)
+                        self._cache_analytics(key, result)
+                    else:  # the AI failed: serve the rule-based result for a while, then try again
+                        self._cache_analytics(key, result, retry=True)
+                    return result
+        self._cache_analytics(key, saved)
+        return saved
 
-    def _saved_analytics(self, dataset_id: str) -> Optional[dict[str, Any]]:
-        saved = self.store.read_json(dataset_id, analytics_file())
-        return saved if isinstance(saved, dict) and saved.get("version") == ANALYTICS_VERSION else None
+    def _saved_analytics(self, dataset_id: str, mode: str) -> Optional[dict[str, Any]]:
+        saved = self.store.read_json(dataset_id, analytics_file(mode))
+        return saved if isinstance(saved, dict) and saved.get("version") == ANALYTICS_VERSION and saved.get("narrative") == mode else None
 
     def _compute_analytics(self, dataset_id: str, meta: dict[str, Any], filters: list[Filter], *, narrated: bool) -> dict[str, Any]:
         profile = DatasetProfile.model_validate(meta["profile"])
@@ -234,33 +243,36 @@ class DatasetService:
             **body,
         }
 
-    def _cached_analytics(self, key: tuple[str, str], max_age: Optional[float] = None) -> Optional[dict[str, Any]]:
+    def _cached_analytics(self, key: tuple[str, str]) -> Optional[dict[str, Any]]:
         with self._analytics_cache_lock:
             entry = self._analytics_cache.get(key)
             if entry is None:
                 return None
-            if max_age is not None and time.monotonic() - entry[0] > max_age:
+            if entry[1] and time.monotonic() - entry[0] > ANALYTICS_RETRY_S:
                 del self._analytics_cache[key]
                 return None
             self._analytics_cache.move_to_end(key)
-            return entry[1]
+            return entry[2]
 
-    def _cache_analytics(self, key: tuple[str, str], value: dict[str, Any]) -> None:
+    def _cache_analytics(self, key: tuple[str, str], value: dict[str, Any], retry: bool = False) -> None:
+        """Keep value under key; with retry, only for ANALYTICS_RETRY_S (the AI failed: ask it again then)."""
         with self._analytics_cache_lock:
-            self._analytics_cache[key] = (time.monotonic(), value)
+            self._analytics_cache[key] = (time.monotonic(), retry, value)
             self._analytics_cache.move_to_end(key)
             while len(self._analytics_cache) > ANALYTICS_CACHE_SIZE:
                 self._analytics_cache.popitem(last=False)
 
     def preview(self, dataset_id: str, table: str, limit: int = 50) -> dict[str, Any]:
-        """The first rows of one table. Raises TableNotFound for a table not in the dataset."""
+        """The first rows of one table, text cut to MAX_PREVIEW_CHARS. Raises TableNotFound for a table
+        not in the dataset, QueryTimeout and QueryError."""
         t = self._profile(dataset_id).table(table)
         if t is None:
             raise TableNotFound(table)
         limit = max(1, min(int(limit), MAX_PREVIEW_ROWS))
         with open_readonly(self.store.db_path(dataset_id)) as con:
             columns, rows, _ = run_query(con, f"SELECT * FROM {quote(t.name)} LIMIT {limit}", max_rows=limit)
-        return {"columns": columns, "rows": rows}
+        cut = [[v[:MAX_PREVIEW_CHARS] if isinstance(v, str) else v for v in r] for r in rows]
+        return {"columns": columns, "rows": cut}
 
     def query(self, dataset_id: str, q: Query, filters: list[Filter] | tuple = ()) -> dict[str, Any]:
         """Run one structured query. Raises QueryError for invalid queries."""

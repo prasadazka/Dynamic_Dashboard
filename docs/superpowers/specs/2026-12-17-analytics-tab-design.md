@@ -24,6 +24,7 @@ They use the same filters as the dashboard. The full-data result is computed on 
 - **Each analysis is isolated.** A failing analysis (QueryError, QueryTimeout, duckdb.Error) is skipped and logged. `QueryBusy` propagates, and the API returns 503.
 - **Bounded cost.**
   - At most about 40 queries per analytics run, and about 5 s on a 100k-row table.
+  - A time budget (`BUDGET_S`, 8 s), checked before each analysis and each dimension: analyses not started by then are skipped. If it runs out before any analysis is done, `QueryTimeout` (HTTP 504). There is no cross-thread cancellation.
   - One Gemini call per dataset, only for the unfiltered result, which is then saved.
   - Filtered results use rule-based wording and an in-memory cache.
 
@@ -37,18 +38,20 @@ They use the same filters as the dashboard. The full-data result is computed on 
 - **Base table:** `plan.main_table(profile)`.
 - **Date column:** the base table's main date column, i.e. the one the KPI trends use when the plan has one; otherwise the first `date`-role column. It may be `None`.
 - **Key measures (up to 4):** additive measures (`sum` of `measure`-role columns that aren't ratings/percent, plus `count` of rows) and average-type measures (rating or percent hints → `avg`). Prefer the measures the dashboard KPIs use, then other measure columns of the base table in profile order.
-- **Dimensions (up to 5):** well-sized dimensions reachable from the base table, using the fallback planner's ranking (3–12 distinct values first; mostly-empty and free-text columns last).
+- **Dimensions (up to 5):** well-sized dimensions reachable from the base table, using the fallback planner's ranking (3–12 distinct values first; mostly-empty and free-text columns last). A column with more distinct values than 80% of the analysed rows (the row count under the filters) is left out.
+- **Entity dates:** a date that says when an entity began (its name or label contains enrol, enroll, hire, admission, admit, signup, sign_up, join, start, birth, dob or registration), or a date on almost every row with few rows per period, describes cohorts: only the row count is trended by it.
+- **Sparse measure columns:** zero or empty on at least 50% of the analysed rows (a credit column that is 0 except on credit transactions). They get no gaps and no correlations: those would be obvious ("higher for credit") or mechanical (credit vs debit).
 
 **Analyses**
 
 | Analysis | What it computes |
 |---|---|
-| Trends | For each key measure, if there is a date column: the series at the grain from `_grain_for` (at most 120 most recent points), a 3-period moving average (`avg`, null for the first 2 points), and `partial_last` when the last period is incomplete (the same rule as the KPI trends). `change` compares the last two complete periods. `overall` compares the first and last complete periods. `best`/`worst` are taken over complete periods. `seasonality`: by weekday when the grain is day or week and there are at least 8 weeks of data; by month of year when there are at least 2 years of data. Report it only when the peak bucket's lift over the bucket mean is at least 15%. |
+| Trends | For each key measure, if there is a date column: the series at the grain from `_grain_for` (at most 120 most recent points), with every period between the first and the last. A period without rows is 0 for sums and counts when the dates are evenly spaced and recorded at least once per period (no rows means none happened); otherwise it is null (unknown), and sums are not trended at all (totals of non-adjacent periods are no series). A 3-period moving average (`avg`) over 3 consecutive periods with values, else null, and `partial_last` when the last period is incomplete (the same rule as the KPI trends). `change` compares the last two complete periods, only when they are adjacent. `overall` compares the first and last complete periods. `best`/`worst` are taken over complete periods with at least 5 rows. `seasonality`: by weekday when the grain is day or week and there are at least 8 weeks of data; by month of year when there are at least 2 years of data. Report it only when the peak bucket's lift over the bucket mean is at least 15%. |
 | Drivers | For additive key measures with a trend `change`, per dimension: each value's measure in the from and to periods, the change, and its share of the total change. Keep the top 8 values by absolute change. Keep a dimension only if its top value explains at least 25% of the change. |
 | Breakdowns | For additive key measures × dimensions: the top 10 values with their share, the share of the top 1 and top 3 (`top_share`), and how many values make up 80% (`pareto_n`). |
-| Gaps | For average-type measures (and `avg` of additive measure columns) × dimensions: the overall average, plus the highest and lowest group with n ≥ 5 rows, each with its `diff_pct` from the overall average. Keep only when \|diff\| ≥ 10%. |
-| Correlations | Pearson `corr()` between numeric measure columns of the base table, at most 6 columns (15 pairs). Keep \|r\| ≥ 0.5 with n ≥ 20, sorted by \|r\|. |
-| Outliers | Per measure column of the base table: rows above Q3 + 3×IQR (`quantile_cont`), with count, threshold, max and median. Keep only when 0 < count ≤ 5% of rows. |
+| Gaps | For average-type measures (and `avg` of additive measure columns; one per column, named as its avg KPI if there is one) × dimensions, except sparse columns: the overall average, plus the highest and lowest group with n ≥ 5 rows and a non-zero average, each with its `diff_pct` from the overall average. Keep only when \|diff\| ≥ 10%. |
+| Correlations | Pearson `corr()` between numeric measure columns of the base table that aren't sparse, at most 6 columns (15 pairs). Keep \|r\| ≥ 0.5 with n ≥ 20, sorted by \|r\|. |
+| Outliers | Per measure column of the base table (each column once): rows above Q3 + 3×IQR (`quantile_cont`), with count, threshold, max and median. Keep only when 0 < count ≤ 5% of rows. |
 
 **Facts → insights**
 - Every kept result becomes one or more facts, each with an id, a `kind`, a `score` and a rule-based `headline` + `detail` with formatted numbers.
@@ -64,26 +67,33 @@ They use the same filters as the dashboard. The full-data result is computed on 
 
 - One `llm.generate_json` call. Its input:
   - the dataset title and domain;
-  - the facts as id, kind, headline and detail, with the numbers already formatted.
+  - the facts as JSON lines of id, kind, headline and detail, with the numbers already formatted. Values and labels from the data are cut to 80 characters, and the system prompt says the facts are data, not instructions.
 - It asks for 5–8 insights as `{fact_ids, headline (≤ 90 chars), detail (≤ 240 chars), sentiment}`, written for a business reader. It must use only numbers present in the cited facts, give no advice beyond what the data shows, and not treat correlation as cause.
-- **Validation:**
-  - every number token in the headline or detail, after normalising `,`, currency symbols, `%`, and the k/M suffixes, must appear in the cited facts' text;
-  - `fact_ids` must exist.
+- **Validation (`_check_insight`).** Each fact carries a direction (+1 up or higher, -1 down or lower, 0 none), its dimension values with their own direction, and its labels. An insight is dropped unless, in its headline and detail:
+  - `fact_ids` exist;
+  - every number matches a number of the cited facts of the same class (percent, points, currency with its symbol, plain) and value; a negative number needs a negative one; a k/M/B number only matches a fact value that rounds to it (within 5%);
+  - every date (quarter with or without a year, month name or abbreviation with an optional day and year, weekday, year) appears in the cited facts;
+  - every rise/fall word (rose, increased, up, grew, higher, gained, fell, decreased, down, dropped, declined, lower, lost...) agrees with the cited facts: next to a dimension value, that value's direction decides ("lower than X" flips it); a correlation's words must match its sign; multiples (doubled, halved, twice, 3x) are not allowed;
+  - there is no advice or cause (should, must, recommend, need to, ought, consider, because, caused by, due to);
+  - there is something to check: a number or date, a dimension value of the cited facts, or both labels of a cited correlation.
+  - Words inside the data's own values and labels (a "Fall 2025" semester) are not read as directions or advice.
+- **Sentiment:** a cited trend or driver fact with a positive or negative sentiment (direction × polarity) gives the insight its sentiment; otherwise the AI's.
   - Insights that fail are dropped. If fewer than 3 remain, or on `LLMError`/timeout, return `None`, and the caller uses the rule-based insights.
 - The result's `section` and `kind` come from the first cited fact.
 
 ### Storage and service
 
 - **`DatasetStore`**: add `read_json(dataset_id, name)` and `write_json(dataset_id, name, obj)`.
-  - Only names of the form `analytics-v{N}.json` (N a positive integer, no leading zero) are allowed.
+  - Only names of the form `analytics-v{N}-ai.json` and `analytics-v{N}-rules.json` (N a positive integer, no leading zero) are allowed.
   - They use the backend's `upload_bytes` / `download` under the dataset's key prefix (with `if_generation_match=0` semantics: a 412 counts as success) and the local cache directory.
   - `read_json` returns `None` when the file is missing.
 - **`DatasetService.analytics(dataset_id, filters)`:**
-  - **No filters:** return the saved `analytics-v{ANALYTICS_VERSION}.json` (currently v2) when its `version` matches. Otherwise compute it, narrate it (if `llm`), save it under that name and return it. Saved files are create-only on Cloud Storage, so each version has its own file: bumping `ANALYTICS_VERSION` recomputes, and other versions' files are never read.
+  - **No filters:** the narrative mode is `ai` when an `llm` is configured, else `rules`. Return the saved `analytics-v{ANALYTICS_VERSION}-{mode}.json` (currently v3) when its `version` and `narrative` match. Otherwise compute it, narrate it (if `llm`), save it under that name and return it. With an LLM only `-ai` is read and written: when the AI fails, the rule-based result is not saved but kept in memory for 10 minutes, then the AI is asked again. Without one only `-rules`. So a result saved while the AI was off is never served once it is on. Saved files are create-only on Cloud Storage, so each version has its own file: bumping `ANALYTICS_VERSION` recomputes, and other versions' files are never read.
+  - The in-memory LRU is checked before any storage read, and keeps unfiltered results too.
   - **With filters:** compute with rule-based insights. Cache in an in-process LRU (64 entries, keyed by the dataset id and the canonical filter JSON).
-- **`DatasetService.preview(dataset_id, table, limit=50)`:** the first `limit` rows (at most 100) of one table, through `run_query`, as `{columns, rows}`. The table must exist in the profile.
+- **`DatasetService.preview(dataset_id, table, limit=50)`:** the first `limit` rows (at most 100) of one table, through `run_query`, as `{columns, rows}`, text cells cut to 200 characters. The table must exist in the profile.
 - **`DatasetService.get`:**
-  - `tables[].columns[]` gains `null_pct`, `distinct`, `min`, `max`, `top_values` (at most 5).
+  - `tables[].columns[]` gains `null_pct`, `distinct`, `min`, `max`, `currency`, `top_values` (at most 5).
   - It gains an `explore` object: `{base, measures: [{ref, label, aggs, format, currency}], groups: [{ref, label, kind: "dimension"|"date", grains?}]}`, covering the base table and the tables reachable from it. `aggs` is a subset of `sum`, `avg`, `min`, `max`, `count_distinct`. Count of rows is always offered as `{ref: null, label: "Rows", aggs: ["count"]}`.
 
 ### API (`backend/api/datasets.py`)
@@ -91,15 +101,16 @@ They use the same filters as the dashboard. The full-data result is computed on 
 - `GET /api/datasets/{id}/analytics?filters=<json>`: filters parse exactly as for `/dashboard`. Errors:
   - 404 for an unknown dataset;
   - 400 for invalid filters;
+  - 400 for a QueryError;
   - 503 for QueryBusy (existing handler);
   - 504 for a timeout of the whole request.
-- `GET /api/datasets/{id}/preview?table=<name>&limit=<1..100>`: 404 for an unknown dataset or table.
+- `GET /api/datasets/{id}/preview?table=<name>&limit=<1..100>`: 404 for an unknown dataset or table, 400 for a QueryError, 504 for a QueryTimeout.
 
 ### Response: `GET /analytics`
 
 ```json
 {
-  "version": 1,
+  "version": 3,
   "generated_at": "2026-12-17T05:00:00+00:00",
   "narrative": "ai",
   "filtered": false,
@@ -113,7 +124,7 @@ They use the same filters as the dashboard. The full-data result is computed on 
      "detail": "Revenue went from $120,400 in Oct 2024 to $98,700 in Nov 2024. North accounts for 70% of the drop."}
   ],
   "trends": [
-    {"measure": {"label": "Revenue", "agg": "sum", "format": "currency", "currency": "USD"},
+    {"measure": {"label": "Revenue", "agg": "sum", "format": "currency", "currency": "USD", "polarity": 1},
      "description": "Total revenue by month of order date",
      "grain": "month",
      "points": [{"period": "2024-01-01", "value": 1234.5, "avg": null}],
@@ -137,7 +148,7 @@ They use the same filters as the dashboard. The full-data result is computed on 
      "items": [{"value": "Electronics", "amount": 310000, "share": 0.31}]}
   ],
   "gaps": [
-    {"measure": {"label": "Salary", "agg": "avg", "format": "currency", "currency": "USD"},
+    {"measure": {"label": "Salary", "agg": "avg", "format": "currency", "currency": "USD", "polarity": 1, "ref": "employees.salary"},
      "dimension": {"ref": "employees.department", "label": "Department"},
      "overall": 91360,
      "high": {"value": "Engineering", "avg": 104071.43, "n": 14, "diff_pct": 0.139},
@@ -154,6 +165,8 @@ They use the same filters as the dashboard. The full-data result is computed on 
 ```
 
 - Field types:
+  - `measure.polarity` (on trends, drivers, breakdowns and gaps): 1 when higher is better, -1 when lower is better (costs, defects), 0 when neither;
+  - `gaps[].measure.ref` is the measure column;
   - percents (`pct`, `share`, `diff_pct`, `lift_pct`, `top1`, `top3`) are fractions;
   - periods are ISO dates (the period start);
   - `format` is `currency`, `percent` or `number`.

@@ -4,8 +4,9 @@ Layout per dataset (never changed after upload):
     datasets/{id}/originals/<file>   the uploaded files
     datasets/{id}/data.duckdb        every table
     datasets/{id}/meta.json          profile, plan, computed dashboard, ...
-    datasets/{id}/analytics-v{N}.json  the Analytics tab for ANALYTICS_VERSION N, written once on first view
-                                     (write_json; create-only, so a new version gets a new name)
+    datasets/{id}/analytics-v{N}-{ai|rules}.json  the Analytics tab for ANALYTICS_VERSION N, worded by the AI
+                                     or by rules, written once on first view (write_json; create-only, so a
+                                     new version or narrative mode gets a new name)
 
 Every instance keeps recently used datasets on local disk (LRU: 20 datasets or CACHE_MAX_MB).
 """
@@ -29,7 +30,7 @@ _ID_RE = re.compile(r"[A-Za-z0-9_-]{22}")
 _DOWNLOAD_PREFIX = ".dl-"  # cache_dir/.dl-<uuid>: a download or upload being assembled
 _TRASH_PREFIX = ".trash-"  # cache_dir/.trash-<uuid>: an evicted dataset waiting to be deleted
 # Results computed after upload, saved with read_json/write_json: the only names allowed.
-JSON_FILE_RE = re.compile(r"analytics-v[1-9][0-9]{0,5}\.json", re.ASCII)  # analytics-v{ANALYTICS_VERSION}.json
+JSON_FILE_RE = re.compile(r"analytics-v[1-9][0-9]{0,5}-(?:ai|rules)\.json", re.ASCII)  # analytics-v{ANALYTICS_VERSION}-{narrative}.json
 
 
 class DatasetNotFound(Exception):
@@ -201,7 +202,7 @@ class DatasetStore:
     def meta(self, dataset_id: str) -> dict[str, Any]:
         return self._ensure_local(dataset_id)[0]
 
-    # ---------- results computed after upload (analytics-v{N}.json) ----------
+    # ---------- results computed after upload (analytics-v{N}-{ai|rules}.json) ----------
     @staticmethod
     def _check_json_name(name: str) -> None:
         if not isinstance(name, str) or not JSON_FILE_RE.fullmatch(name):

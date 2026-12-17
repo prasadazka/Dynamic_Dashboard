@@ -213,6 +213,8 @@ def analytics(dataset_id: str, request: Request, filters: Optional[str] = None):
         return _service(request).analytics(dataset_id, parsed)
     except DatasetNotFound:
         raise _not_found() from None
+    except QueryError as e:
+        raise HTTPException(400, str(e)) from e
     except QueryTimeout as e:
         raise HTTPException(504, "The analysis took too long. Try a narrower filter.") from e
 
@@ -226,6 +228,10 @@ def preview(dataset_id: str, request: Request, table: str, limit: int = QueryPar
         raise _not_found() from None
     except TableNotFound:
         raise HTTPException(404, "This dataset has no such table.") from None
+    except QueryError as e:
+        raise HTTPException(400, str(e)) from e
+    except QueryTimeout as e:
+        raise HTTPException(504, "The preview took too long. Please try again.") from e
 
 
 @router.post("/{dataset_id}/query")

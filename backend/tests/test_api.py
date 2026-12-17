@@ -13,6 +13,7 @@ from backend.config import Settings
 from backend import main as main_module
 from backend.datasets.db import QueryTimeout
 from backend.datasets.llm import LLMBusy
+from backend.datasets.query import QueryError
 from backend.datasets.store import DatasetStore, LocalBackend
 from backend.main import create_app
 from backend.tests.fakes import FakeLLM, turn
@@ -628,10 +629,34 @@ def test_analytics_busy_is_503_and_timeout_is_504(make_client, monkeypatch):
     def slow(*args, **kwargs):
         raise QueryTimeout("slow")
 
+    def invalid(*args, **kwargs):
+        raise QueryError("bad")
+
     monkeypatch.setattr(insights, "run_query", busy)
     assert client.get(url).status_code == 503
     monkeypatch.setattr(insights, "run_query", slow)
     assert client.get(url).status_code == 504
+    monkeypatch.setattr(insights, "run_query", invalid)
+    assert client.get(url).status_code == 400
+
+
+def test_preview_timeout_is_504_and_a_query_error_is_400(make_client, monkeypatch):
+    from backend.datasets import service as service_module
+
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/preview"
+
+    def slow(*args, **kwargs):
+        raise QueryTimeout("slow")
+
+    def invalid(*args, **kwargs):
+        raise QueryError("bad")
+
+    monkeypatch.setattr(service_module, "run_query", slow)
+    assert client.get(url, params={"table": "orders"}).status_code == 504
+    monkeypatch.setattr(service_module, "run_query", invalid)
+    assert client.get(url, params={"table": "orders"}).status_code == 400
 
 
 def test_preview_endpoint(make_client):
