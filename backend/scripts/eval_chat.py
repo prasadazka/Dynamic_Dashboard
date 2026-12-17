@@ -32,7 +32,7 @@ EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 DECLINE_RE = re.compile(
     r"\b(can't|can\u2019t|cannot|not able|unable|not available|doesn't contain|does not contain|"
     r"no such|isn't in|is not in|not in the data|don't have access|do not have access|"
-    r"not included|(?:isn't|aren't) included|not part of)\b",
+    r"not included|(?:isn't|aren't) included|not part of|(?:does not|doesn't) include)\b",
     re.I,
 )
 

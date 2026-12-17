@@ -54,7 +54,7 @@ Set in `deploy.yml` with `--set-env-vars`:
 | Variable | Value on Cloud Run |
 |---|---|
 | `GCS_BUCKET` | `dynamicai-496506-savant-datasets` (required: on Cloud Run the app refuses to start without it) |
-| `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` |
+| `GEMINI_MODELS` | `gemini-3.8-flash,gemini-4-argon` |
 | `VERTEX_LOCATION` | `global` |
 | `GOOGLE_CLOUD_PROJECT` | `dynamicai-496506` |
 | `TRUSTED_PROXY_HOPS` | `1` (the `*.run.app` URL; use `2` behind an external HTTPS load balancer) |
@@ -80,15 +80,15 @@ above uses the default on Cloud Run.
 | `CACHE_DIR` | `<system temp dir>/savant-cache` (`/tmp/savant-cache` on Cloud Run) | Local copies of recently used datasets |
 | `CACHE_MAX_MB` | `256` | Cache size cap (also at most 20 datasets). On Cloud Run it counts against memory |
 | `AI_ENABLED` | `true` | `false`: no Gemini; rule-based dashboards, chat disabled |
-| `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` | Preferred model first. A model that returns 403 or 404 is skipped for the life of the process |
+| `GEMINI_MODELS` | `gemini-3.8-flash,gemini-4-argon` | Preferred model first. A model that returns 403 or 404 is skipped for the life of the process |
 | `GOOGLE_CLOUD_PROJECT` | unset | Vertex AI project. Unset: the project of the Application Default Credentials |
 | `VERTEX_LOCATION` | `global` | Gemini 3.x and 4 models are served from `global` only (`us-central1` returns 404) |
 | `GEMINI_THINKING` | `low` | Gemini thinking level for planning, analytics narration and chat: `default` (no thinking config: the model's own default), `minimal`, `low`, `medium` or `high`. A model that rejects the level (400) is called without a thinking config from then on, logged once. See "Thinking level" below |
 | `MAX_UPLOAD_MB` | `30` | Upload size limit (Cloud Run's request limit is 32 MB) |
 | `MAX_SHEETS` | `30` | Tables (CSV files plus Excel sheets) per upload |
 | `MAX_ROWS` | `500000` | Rows per table (CSV file or Excel sheet) |
-| `CHAT_PER_IP_LIMIT` | `30` | Chat questions per visitor per hour |
-| `CHAT_GLOBAL_LIMIT` | `400` | Chat questions per instance per hour |
+| `CHAT_PER_IP_LIMIT` | `15` | Chat questions per visitor per hour |
+| `CHAT_GLOBAL_LIMIT` | `60` | Chat questions per instance per hour |
 | `UPLOAD_PER_IP_LIMIT` | `20` | Uploads per visitor per hour |
 | `UPLOAD_GLOBAL_LIMIT` | `200` | Uploads per instance per hour |
 | `TRUSTED_PROXY_HOPS` | `1` | Proxies that append to `X-Forwarded-For`; the rate limits use the address they added |
@@ -108,8 +108,8 @@ on it; the image defaults to 8080).
 
 ## Models
 
-`gemini-4-argon` first, `gemini-3.8-flash` as fallback, location `global` (the newer
-models return 404 in `us-central1`). On 2026-12-16 the live chat eval scored 38/38 with
+`gemini-3.8-flash` first (much cheaper per question; this is a demo), `gemini-4-argon` as
+fallback, location `global` (the newer models return 404 in `us-central1`). On 2026-12-16 the live chat eval scored 38/38 with
 `gemini-4-argon` and 37/38 with `gemini-3.8-flash` (one Vertex timeout).
 `gemini-4-neon` returned 403: it needs a billing tier this project lacks. To change
 models, edit `GEMINI_MODELS` in `deploy.yml` (and the default in `backend/config.py`

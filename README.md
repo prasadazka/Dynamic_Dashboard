@@ -66,15 +66,15 @@ The Cloud Run values are in `docs/gcp_deploy.md`.
 | `CACHE_DIR` | `<system temp dir>/savant-cache` | Local copies of recently used datasets |
 | `CACHE_MAX_MB` | `256` | Cache size cap (also at most 20 datasets) |
 | `AI_ENABLED` | `true` | `false`: rule-based dashboards, chat disabled |
-| `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` | Preferred model first; one that returns 403 or 404 is skipped |
+| `GEMINI_MODELS` | `gemini-3.8-flash,gemini-4-argon` | Preferred model first; one that returns 403 or 404 is skipped |
 | `GOOGLE_CLOUD_PROJECT` | unset | Vertex AI project. Unset: the credentials' project |
 | `VERTEX_LOCATION` | `global` | Gemini 3.x and 4 models are served from `global` only |
 | `GEMINI_THINKING` | `low` | Gemini thinking level: `default` (the model's own), `minimal`, `low`, `medium` or `high`. A model that rejects the level is called without one (logged once). Measurements in `docs/gcp_deploy.md` |
 | `MAX_UPLOAD_MB` | `30` | Upload size limit |
 | `MAX_SHEETS` | `30` | Tables (CSV files plus Excel sheets) per upload |
 | `MAX_ROWS` | `500000` | Rows per table |
-| `CHAT_PER_IP_LIMIT` | `30` | Chat questions per visitor per hour |
-| `CHAT_GLOBAL_LIMIT` | `400` | Chat questions per instance per hour |
+| `CHAT_PER_IP_LIMIT` | `15` | Chat questions per visitor per hour |
+| `CHAT_GLOBAL_LIMIT` | `60` | Chat questions per instance per hour |
 | `UPLOAD_PER_IP_LIMIT` | `20` | Uploads per visitor per hour |
 | `UPLOAD_GLOBAL_LIMIT` | `200` | Uploads per instance per hour |
 | `TRUSTED_PROXY_HOPS` | `1` | Proxies that append to `X-Forwarded-For` (Cloud Run: 1; behind an external load balancer: 2) |
