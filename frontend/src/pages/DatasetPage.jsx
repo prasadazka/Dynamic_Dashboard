@@ -116,7 +116,11 @@ const DatasetPage = () => {
     return (
       <div className="max-w-md mx-auto text-center py-20" role="alert">
         <h1 className="text-2xl font-bold text-gray-900 mb-2">{notFound ? 'Dataset not found' : 'Something went wrong'}</h1>
-        <p className="text-gray-600 mb-6">{loadError.message}</p>
+        <p className="text-gray-600 mb-6">
+          {notFound
+            ? 'This link may be wrong, or the dataset was deleted after 30 days. Upload the file again to rebuild the dashboard.'
+            : loadError.message}
+        </p>
         <div className="flex items-center justify-center gap-3">
           {!notFound && (
             <button type="button" onClick={() => setLoadAttempt((n) => n + 1)} className="btn btn-primary inline-flex items-center gap-2">

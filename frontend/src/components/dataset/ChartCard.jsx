@@ -56,9 +56,10 @@ function xFormatter(x, rows, grain) {
   return (v) => (typeof v === 'number' ? formatTableValue(v, { plainInteger: plain }) : formatCell(v, grain))
 }
 
-// `measures`: columns formatted with `format` (currency, percent...). `verbatim`: data values used as
-// column names (pivoted series) whose headers are shown as-is. `grains`: {column: grain} for date columns.
-export function DataTable({ columns, rows, format = null, currency = null, measures = [], verbatim = [], grains = {} }) {
+// `measures`: columns formatted with `formats[column]` when given (a table mixing revenue and units),
+// otherwise with `format` (currency, percent...). `verbatim`: data values used as column names (pivoted
+// series) whose headers are shown as-is. `grains`: {column: grain} for date columns.
+export function DataTable({ columns, rows, format = null, formats = null, currency = null, measures = [], verbatim = [], grains = {} }) {
   if (!rows?.length) return <p className="text-sm text-gray-500 py-6 text-center">No rows.</p>
   const values = (c, j) => rows.map((row) => (Array.isArray(row) ? row[j] : row?.[c]))
   const plain = columns.map((c, j) => !measures.includes(c) && isPlainIntegerColumn(c, values(c, j)))
@@ -79,11 +80,12 @@ export function DataTable({ columns, rows, format = null, currency = null, measu
             <tr key={i} className="border-b border-gray-100 last:border-0">
               {columns.map((c, j) => {
                 const v = Array.isArray(row) ? row[j] : row?.[c]
-                const isMeasure = typeof v === 'number' && format && measures.includes(c)
+                const fmt = formats?.[c] || format
+                const isMeasure = typeof v === 'number' && fmt && measures.includes(c)
                 return (
                   <td key={`${j}-${c}`} className={`px-2 py-1.5 text-gray-800 ${typeof v === 'number' ? 'text-right tabular-nums' : ''}`}>
                     {isMeasure
-                      ? formatTableValue(v, { format, currency })
+                      ? formatTableValue(v, { format: fmt, currency })
                       : typeof v === 'number'
                         ? formatTableValue(v, { plainInteger: plain[j] })
                         : formatCell(v, grains[c] || null)}
@@ -108,6 +110,7 @@ export function ChartTable({ chart, currency = null }) {
       columns={columns}
       rows={chart.rows}
       format={chart.format}
+      formats={pivoted ? null : chart.formats}
       currency={currency}
       measures={series}
       verbatim={pivoted ? series : []}

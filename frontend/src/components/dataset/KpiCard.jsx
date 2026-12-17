@@ -25,10 +25,13 @@ const KpiCard = ({ kpi, currency = null, filterNote = null }) => {
       </p>
       {kpi.error && <p className="text-[11px] text-gray-400">{kpi.error}</p>}
       {change !== null && change !== undefined && (
-        <p className="mt-1 flex items-center gap-1 text-xs text-gray-600">
-          <TrendIcon className="w-3.5 h-3.5" aria-hidden="true" />
-          <span className="font-semibold tabular-nums whitespace-nowrap">{points !== null ? formatPoints(points) : formatChange(change)}</span>
-          <span className="text-gray-400 truncate">
+        // The change stays on one line; the period label wraps (onto its own line when it doesn't fit), never cut off.
+        <p className="mt-1 flex flex-wrap items-center gap-x-1 text-xs text-gray-600">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+            <TrendIcon className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="font-semibold tabular-nums">{points !== null ? formatPoints(points) : formatChange(change)}</span>
+          </span>
+          <span className="text-gray-400 min-w-0 break-words">
             {period(trend.period)} vs {period(trend.previous_period)}
           </span>
         </p>
