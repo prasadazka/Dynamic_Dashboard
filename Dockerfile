@@ -34,4 +34,5 @@ ENV PORT=8080
 EXPOSE 8080
 
 # Run with one worker — Cloud Run scales horizontally, not by process count.
-CMD exec uvicorn backend.main:app --host 0.0.0.0 --port ${PORT}
+# create_app is a factory: settings, Gemini client and storage are built at startup.
+CMD exec uvicorn backend.main:create_app --factory --host 0.0.0.0 --port ${PORT}
