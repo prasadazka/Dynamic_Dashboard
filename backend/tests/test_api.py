@@ -414,6 +414,39 @@ def test_unknown_api_paths_are_json_404(spa_client):
         assert r.headers["content-type"].startswith("application/json"), path
 
 
+def test_hashed_assets_are_cached_for_good_and_index_is_revalidated(spa_client):
+    r = spa_client.get("/assets/app.js")
+    assert r.status_code == 200 and r.headers["cache-control"] == "public, max-age=31536000, immutable"
+    for path in ["/", "/index.html", "/d/abc/analytics", "/assets/missing.js"]:
+        r = spa_client.get(path)
+        assert "INDEX" in r.text and r.headers["cache-control"] == "no-cache", path
+
+
+def test_large_responses_are_gzipped_when_accepted(spa_client, tmp_path):
+    (tmp_path / "dist" / "assets" / "big.js").write_text("console.log('BIG');\n" * 2000, encoding="utf-8")
+    r = spa_client.get("/assets/big.js", headers={"Accept-Encoding": "gzip"})
+    assert r.status_code == 200 and r.headers["content-encoding"] == "gzip"
+    assert r.text.count("BIG") == 2000  # the client decompressed it
+    assert int(r.headers["content-length"]) < 2000  # 40 KB of JS compresses to well under 2 KB
+    assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert "content-encoding" not in spa_client.get("/assets/big.js", headers={"Accept-Encoding": "identity"}).headers
+    # Small responses are left alone.
+    assert "content-encoding" not in spa_client.get("/assets/app.js", headers={"Accept-Encoding": "gzip"}).headers
+
+
+def test_api_json_is_gzipped_and_never_cached(make_client):
+    client = make_client()
+    r = _upload(client, retail_workbook())  # a multipart upload still works under the middleware
+    assert r.status_code == 200, r.text
+    assert r.headers["cache-control"] == "no-store"
+    dash = client.get(f"/api/datasets/{r.json()['id']}/dashboard", headers={"Accept-Encoding": "gzip"})
+    assert dash.status_code == 200 and dash.headers["content-encoding"] == "gzip"
+    assert dash.headers["cache-control"] == "no-store"
+    assert len(dash.json()["kpis"]) >= 4
+    assert client.get("/api/health").headers["cache-control"] == "no-store"
+    assert client.get("/api/nope").headers["cache-control"] == "no-store"
+
+
 def test_api_health_is_not_shadowed_by_the_spa(spa_client):
     r = spa_client.get("/api/health")
     assert r.status_code == 200 and r.json()["status"] == "ok"
