@@ -92,8 +92,10 @@ const DriverCard = ({ driver }) => {
           <span className="inline-block w-3 h-3 rounded-sm" style={{ background: DOWN_COLOR }} /> Decrease (−)
         </span>
       </p>
-      {/* The chart as a table for screen readers. */}
-      <table className="sr-only">
+      {/* The chart as a table for screen readers. In a clipped div: a table ignores sr-only's 1px width,
+          and would widen the page (a horizontal scrollbar). */}
+      <div className="sr-only">
+      <table>
         <caption>{title}</caption>
         <thead>
           <tr>
@@ -118,6 +120,7 @@ const DriverCard = ({ driver }) => {
           ))}
         </tbody>
       </table>
+      </div>
     </Card>
   )
 }

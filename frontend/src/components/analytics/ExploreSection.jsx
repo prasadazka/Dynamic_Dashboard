@@ -26,7 +26,28 @@ function useDebounced(value, ms) {
   return debounced
 }
 
-const lower = (s) => (s ? s.charAt(0).toLowerCase() + s.slice(1) : s)
+// Mid-sentence label: "Customer Name" -> "customer name", keeping acronyms ("Customer ID" -> "customer ID").
+const lower = (s) => (s ? s.replace(/\b[A-Z][a-z]+\b/g, (w) => w.toLowerCase()) : s)
+
+const columnOf = (ref, tables) => {
+  if (!ref) return null
+  const [table, column] = ref.split('.')
+  return tables.find((t) => t.name === table)?.columns?.find((c) => c.name === column) || null
+}
+
+// The first chart: a summable measure (revenue, units) rather than an id count, by a dimension with a
+// handful of values (2-12) rather than one value per row; else a date, else the first group.
+function defaultChoice(measures, groups, tables) {
+  const firstRef = measures.findIndex((m) => m.ref)
+  const summable = measures.findIndex((m) => m.ref && m.aggs?.includes('sum'))
+  const mi = Math.max(0, summable >= 0 ? summable : firstRef)
+  const distinct = (g) => columnOf(g.ref, tables)?.distinct
+  const sized = groups.findIndex((g) => g.kind !== 'date' && distinct(g) >= 2 && distinct(g) <= 12)
+  const date = groups.findIndex((g) => g.kind === 'date')
+  const dimension = groups.findIndex((g) => g.kind !== 'date')
+  const gi = Math.max(0, [sized, date, dimension].find((i) => i >= 0) ?? 0)
+  return { mi, gi }
+}
 
 function measureName(measure, agg) {
   if (agg === 'count' && !measure.ref) return measure.label || 'Rows'
@@ -37,8 +58,7 @@ function measureName(measure, agg) {
 // Like the dashboard (execute._scale): avg/min/max of a percent column holding fractions (0-1) is shown as 0-100.
 function percentScale(measure, agg, tables) {
   if (measure.format !== 'percent' || !['avg', 'min', 'max'].includes(agg) || !measure.ref) return 1
-  const [table, column] = measure.ref.split('.')
-  const col = tables.find((t) => t.name === table)?.columns?.find((c) => c.name === column)
+  const col = columnOf(measure.ref, tables)
   if (!col) return 1
   if (col.dtype === 'boolean') return 100
   const fraction = typeof col.min === 'number' && typeof col.max === 'number' && col.min >= 0 && col.max <= 1
@@ -69,8 +89,7 @@ const ExploreSection = ({ dataset, filters, options, accent }) => {
   const explore = dataset.explore
   const measures = useMemo(() => explore?.measures || [], [explore])
   const groups = useMemo(() => explore?.groups || [], [explore])
-  const firstMeasure = Math.max(0, measures.findIndex((m) => m.ref))
-  const firstGroup = Math.max(0, groups.findIndex((g) => g.kind !== 'date'))
+  const { mi: firstMeasure, gi: firstGroup } = defaultChoice(measures, groups, dataset.tables || [])
 
   const [mi, setMi] = useState(firstMeasure)
   const [agg, setAgg] = useState(() => {
