@@ -59,7 +59,7 @@ jobs:
             --timeout 300 \
             --concurrency 40 \
             --max-instances 5 \
-            --set-env-vars "^@^GCS_BUCKET=dynamicai-496506-savant-datasets@GEMINI_MODELS=gemini-4-argon,gemini-3.8-flash@VERTEX_LOCATION=global@GOOGLE_CLOUD_PROJECT=dynamicai-496506@TRUSTED_PROXY_HOPS=1" \
+            --set-env-vars "^@^GCS_BUCKET=dynamicai-496506-savant-datasets@GEMINI_MODELS=gemini-3.8-flash,gemini-4-argon@VERTEX_LOCATION=global@GOOGLE_CLOUD_PROJECT=dynamicai-496506@TRUSTED_PROXY_HOPS=1" \
             --remove-secrets "GROQ_API_KEY"
 
       - name: Show service URL
