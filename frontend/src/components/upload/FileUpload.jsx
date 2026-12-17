@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { FiUploadCloud, FiFile, FiX, FiAlertCircle, FiInfo } from 'react-icons/fi'
 import { uploadDataset } from '../../api/datasets'
+import { preloadDatasetPage } from '../../pages/lazyPages'
 
 const ACCEPTED = ['.csv', '.xlsx', '.xlsm']
 const MAX_MB = 30
@@ -80,6 +81,7 @@ const FileUpload = () => {
     setError(null)
     setStage(0)
     submitting.current = true
+    preloadDatasetPage()
     try {
       const dataset = await uploadDataset(files)
       navigate(`/d/${dataset.id}`)

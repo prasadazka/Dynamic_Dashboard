@@ -2,17 +2,9 @@
 import { Link, NavLink, useSearchParams } from 'react-router-dom'
 import { FiAlertCircle, FiBarChart2, FiHome, FiRefreshCw, FiX } from 'react-icons/fi'
 import DatasetChat from './DatasetChat'
+import { datasetPaths, filterSearch } from '../../utils/datasetPaths'
 
-// `?f=...` of the current URL (the filters), to carry across the dataset pages; '' without filters.
-export function filterSearch(searchParams) {
-  const f = searchParams.get('f')
-  return f ? `?${new URLSearchParams({ f })}` : ''
-}
-
-export const datasetPaths = (id) => ({
-  dashboard: `/d/${id}`,
-  analytics: `/d/${id}/analytics`,
-})
+export { datasetPaths, filterSearch }
 
 // The initial load failed: "not found" (404) or an error with a retry.
 export const LoadErrorPage = ({ error, onRetry, what = 'dashboard' }) => {
