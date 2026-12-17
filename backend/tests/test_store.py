@@ -383,3 +383,58 @@ def test_gcs_uploads_only_create_new_objects_so_retries_are_safe(tmp_path):
     backend.bucket = type("B", (), {"blob": lambda self, key: _RecordingBlob(calls, ServiceUnavailable("down"))})()
     with pytest.raises(ServiceUnavailable):
         backend.upload_bytes("datasets/x/meta.json", b"{}")
+
+
+def test_json_round_trip_is_cached_and_shared_through_the_backend(tmp_path):
+    backend = LocalBackend(tmp_path / "bucket")
+    a = DatasetStore(backend, tmp_path / "cache_a")
+    dataset_id = new_dataset_id()
+    a.save(dataset_id, [("f.csv", b"a\n1\n")], _db(tmp_path), {"id": dataset_id})
+    assert a.read_json(dataset_id, "analytics-v1-ai.json") is None
+    a.write_json(dataset_id, "analytics-v1-ai.json", {"version": 1, "x": [1, 2]})
+    assert a.read_json(dataset_id, "analytics-v1-ai.json") == {"version": 1, "x": [1, 2]}
+    assert (tmp_path / "bucket" / "datasets" / dataset_id / "analytics-v1-ai.json").is_file()
+    assert (tmp_path / "cache_a" / dataset_id / "analytics-v1-ai.json").is_file()  # cached with the dataset
+
+    b = DatasetStore(backend, tmp_path / "cache_b")  # another instance: fetched from the backend once
+    assert b.read_json(dataset_id, "analytics-v1-ai.json") == {"version": 1, "x": [1, 2]}
+    assert (tmp_path / "cache_b" / dataset_id / "analytics-v1-ai.json").is_file()
+    assert not any(p.name.startswith(".dl-") for p in (tmp_path / "cache_b").iterdir())
+
+
+def test_json_files_are_limited_to_known_names(tmp_path):
+    store = DatasetStore(LocalBackend(tmp_path / "bucket"), tmp_path / "cache")
+    dataset_id = new_dataset_id()
+    store.save(dataset_id, [("f.csv", b"a\n1\n")], _db(tmp_path), {"id": dataset_id})
+    bad_names = (
+        "meta.json", "../x.json", "data.duckdb", "analytics.json", "analytics-v.json", "analytics-v1.json.part",
+        "analytics-v01.json", "analytics-v-1.json", "analytics-v1a.json", "analytics-v1.jsonx", "xanalytics-v1.json",
+        "analytics-v1.json/../meta.json", "analytics-v1.json\n", "analytics-v\u0661.json", "analytics-v1234567.json",
+        "analytics-v1.json", "analytics-v2.json", "analytics-v1-AI.json", "analytics-v1-gemini.json", "analytics-v1-ai.json.part",
+        "analytics-v01-ai.json", "analytics-v1--ai.json", "analytics-v1-ai-rules.json", "analytics-v1-ai.json\n", "analytics-v1-.json",
+    )
+    for bad in bad_names:
+        with pytest.raises(ValueError):
+            store.write_json(dataset_id, bad, {})
+        with pytest.raises(ValueError):
+            store.read_json(dataset_id, bad)
+    for good in ("analytics-v1-ai.json", "analytics-v2-rules.json", "analytics-v10-ai.json"):
+        assert store.read_json(dataset_id, good) is None
+    assert store.meta(dataset_id) == {"id": dataset_id}
+    with pytest.raises(DatasetNotFound):
+        store.read_json(new_dataset_id(), "analytics-v1-ai.json")
+
+
+def test_gcs_json_write_is_create_only(tmp_path):
+    from google.api_core.exceptions import PreconditionFailed
+
+    calls = []
+    backend = GcsBackend.__new__(GcsBackend)
+    backend.bucket = type("B", (), {"blob": lambda self, key: _RecordingBlob(calls, PreconditionFailed("exists"))})()
+    store = DatasetStore(LocalBackend(tmp_path / "bucket"), tmp_path / "cache")
+    dataset_id = new_dataset_id()
+    store.save(dataset_id, [("f.csv", b"a\n1\n")], _db(tmp_path), {"id": dataset_id})
+    store.backend = backend  # the dataset is cached; writes now go to "Cloud Storage"
+    store.write_json(dataset_id, "analytics-v1-ai.json", {"version": 1})  # a 412 counts as success
+    assert calls == [("string", {"if_generation_match": 0})]
+    assert store.read_json(dataset_id, "analytics-v1-ai.json") == {"version": 1}

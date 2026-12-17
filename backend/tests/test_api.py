@@ -13,6 +13,7 @@ from backend.config import Settings
 from backend import main as main_module
 from backend.datasets.db import QueryTimeout
 from backend.datasets.llm import LLMBusy
+from backend.datasets.query import QueryError
 from backend.datasets.store import DatasetStore, LocalBackend
 from backend.main import create_app
 from backend.tests.fakes import FakeLLM, turn
@@ -590,3 +591,94 @@ def test_upload_queue_settings_from_env_and_checks(monkeypatch):
         with pytest.raises(RuntimeError):
             dataclasses.replace(s, gcs_bucket="b", **bad).check()
     dataclasses.replace(s, gcs_bucket="b", max_concurrent_uploads=2, max_pending_uploads=2, upload_queue_wait_s=0).check()
+
+
+# ---------- analytics and preview ----------
+def test_analytics_endpoint(make_client):
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/analytics"
+    r = client.get(url)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert set(body) == {
+        "version", "generated_at", "narrative", "filtered", "applied_filters", "skipped_filters", "base", "date_column",
+        "insights", "trends", "drivers", "breakdowns", "gaps", "correlations", "outliers",
+    }
+    assert body["narrative"] == "rules" and body["base"]["table"] == "orders"
+    north = json.dumps([{"column": "customers.region", "op": "in", "value": ["North"]}])
+    filtered = client.get(url, params={"filters": north}).json()
+    assert filtered["filtered"] is True and filtered["base"]["rows"] < body["base"]["rows"]
+    assert client.get(url, params={"filters": "not json"}).status_code == 400
+    assert client.get(url, params={"filters": json.dumps([{"column": "x"}])}).status_code == 400
+    assert client.get(f"/api/datasets/{'x' * 22}/analytics").status_code == 404
+    assert client.get("/api/datasets/bad/analytics").status_code == 404
+
+
+def test_analytics_busy_is_503_and_timeout_is_504(make_client, monkeypatch):
+    from backend.datasets import insights
+    from backend.datasets.db import QueryBusy
+
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/analytics"
+
+    def busy(*args, **kwargs):
+        raise QueryBusy("busy")
+
+    def slow(*args, **kwargs):
+        raise QueryTimeout("slow")
+
+    def invalid(*args, **kwargs):
+        raise QueryError("bad")
+
+    monkeypatch.setattr(insights, "run_query", busy)
+    assert client.get(url).status_code == 503
+    monkeypatch.setattr(insights, "run_query", slow)
+    assert client.get(url).status_code == 504
+    monkeypatch.setattr(insights, "run_query", invalid)
+    assert client.get(url).status_code == 400
+
+
+def test_preview_timeout_is_504_and_a_query_error_is_400(make_client, monkeypatch):
+    from backend.datasets import service as service_module
+
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/preview"
+
+    def slow(*args, **kwargs):
+        raise QueryTimeout("slow")
+
+    def invalid(*args, **kwargs):
+        raise QueryError("bad")
+
+    monkeypatch.setattr(service_module, "run_query", slow)
+    assert client.get(url, params={"table": "orders"}).status_code == 504
+    monkeypatch.setattr(service_module, "run_query", invalid)
+    assert client.get(url, params={"table": "orders"}).status_code == 400
+
+
+def test_preview_endpoint(make_client):
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    url = f"/api/datasets/{meta['id']}/preview"
+    r = client.get(url, params={"table": "products", "limit": 3})
+    assert r.status_code == 200, r.text
+    assert r.json()["columns"][0] == "product_id" and len(r.json()["rows"]) == 3
+    assert len(client.get(url, params={"table": "orders"}).json()["rows"]) == 50
+    assert client.get(url, params={"table": "nope"}).status_code == 404
+    assert client.get(url).status_code == 422
+    assert client.get(url, params={"table": "orders", "limit": 0}).status_code == 422
+    assert client.get(url, params={"table": "orders", "limit": 101}).status_code == 422
+    assert client.get(f"/api/datasets/{'x' * 22}/preview", params={"table": "orders"}).status_code == 404
+
+
+def test_explore_query_with_a_label_as_output_name(make_client):
+    client = make_client()
+    meta = _upload(client, retail_workbook()).json()
+    explore = meta["explore"]
+    body = {"query": {"base": explore["base"], "measures": [{"agg": "sum", "column": "orders.total_amount", "as": "Total Amount"}], "group_by": [{"column": "customers.region"}], "limit": 10}}
+    r = client.post(f"/api/datasets/{meta['id']}/query", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["columns"] == ["region", "Total_Amount"]

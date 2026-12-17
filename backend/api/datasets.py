@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from typing import Annotated, Any, Iterator, Optional
 
 import duckdb
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query as QueryParam, Request
 from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, ValidationError, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -24,7 +24,7 @@ from backend.datasets.db import QueryTimeout
 from backend.datasets.ingest import IngestError
 from backend.datasets.llm import LLMBusy, LLMError
 from backend.datasets.query import Filter, Query, QueryError
-from backend.datasets.service import ChatUnavailable, DatasetService
+from backend.datasets.service import ChatUnavailable, DatasetService, TableNotFound
 from backend.datasets.store import DatasetNotFound
 
 log = logging.getLogger(__name__)
@@ -184,19 +184,54 @@ def get_dataset(dataset_id: str, request: Request):
         raise _not_found() from None
 
 
-@router.get("/{dataset_id}/dashboard")
-def dashboard(dataset_id: str, request: Request, filters: Optional[str] = None):
-    """filters: JSON list of {column, op, value}, e.g. [{"column":"customers.region","op":"in","value":["North"]}]."""
+def _parse_filters(filters: Optional[str]) -> list[Filter]:
+    """The ?filters= JSON of /dashboard and /analytics; 400 when it isn't a valid filter list."""
     try:
         if filters and len(filters) > MAX_FILTERS_PARAM_CHARS:
             raise ValueError("filters too long")
-        parsed = _filters_adapter.validate_python(json.loads(filters)) if filters else []
+        return _filters_adapter.validate_python(json.loads(filters)) if filters else []
     except (ValueError, TypeError, RecursionError, ValidationError) as e:
         raise HTTPException(400, "Invalid filters.") from e
+
+
+@router.get("/{dataset_id}/dashboard")
+def dashboard(dataset_id: str, request: Request, filters: Optional[str] = None):
+    """filters: JSON list of {column, op, value}, e.g. [{"column":"customers.region","op":"in","value":["North"]}]."""
+    parsed = _parse_filters(filters)
     try:
         return _service(request).dashboard(dataset_id, parsed)
     except DatasetNotFound:
         raise _not_found() from None
+
+
+@router.get("/{dataset_id}/analytics")
+def analytics(dataset_id: str, request: Request, filters: Optional[str] = None):
+    """Insights, trends, drivers, breakdowns, gaps, correlations and outliers; filters as for /dashboard.
+    A busy server (every query slot taken) is a 503 through main.py's handler."""
+    parsed = _parse_filters(filters)
+    try:
+        return _service(request).analytics(dataset_id, parsed)
+    except DatasetNotFound:
+        raise _not_found() from None
+    except QueryError as e:
+        raise HTTPException(400, str(e)) from e
+    except QueryTimeout as e:
+        raise HTTPException(504, "The analysis took too long. Try a narrower filter.") from e
+
+
+@router.get("/{dataset_id}/preview")
+def preview(dataset_id: str, request: Request, table: str, limit: int = QueryParam(50, ge=1, le=100)):
+    """The first `limit` rows of one table of the dataset."""
+    try:
+        return _service(request).preview(dataset_id, table, limit)
+    except DatasetNotFound:
+        raise _not_found() from None
+    except TableNotFound:
+        raise HTTPException(404, "This dataset has no such table.") from None
+    except QueryError as e:
+        raise HTTPException(400, str(e)) from e
+    except QueryTimeout as e:
+        raise HTTPException(504, "The preview took too long. Please try again.") from e
 
 
 @router.post("/{dataset_id}/query")

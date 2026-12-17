@@ -4,6 +4,9 @@ Layout per dataset (never changed after upload):
     datasets/{id}/originals/<file>   the uploaded files
     datasets/{id}/data.duckdb        every table
     datasets/{id}/meta.json          profile, plan, computed dashboard, ...
+    datasets/{id}/analytics-v{N}-{ai|rules}.json  the Analytics tab for ANALYTICS_VERSION N, worded by the AI
+                                     or by rules, written once on first view (write_json; create-only, so a
+                                     new version or narrative mode gets a new name)
 
 Every instance keeps recently used datasets on local disk (LRU: 20 datasets or CACHE_MAX_MB).
 """
@@ -26,6 +29,8 @@ log = logging.getLogger(__name__)
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{22}")
 _DOWNLOAD_PREFIX = ".dl-"  # cache_dir/.dl-<uuid>: a download or upload being assembled
 _TRASH_PREFIX = ".trash-"  # cache_dir/.trash-<uuid>: an evicted dataset waiting to be deleted
+# Results computed after upload, saved with read_json/write_json: the only names allowed.
+JSON_FILE_RE = re.compile(r"analytics-v[1-9][0-9]{0,5}-(?:ai|rules)\.json", re.ASCII)  # analytics-v{ANALYTICS_VERSION}-{narrative}.json
 
 
 class DatasetNotFound(Exception):
@@ -196,6 +201,54 @@ class DatasetStore:
 
     def meta(self, dataset_id: str) -> dict[str, Any]:
         return self._ensure_local(dataset_id)[0]
+
+    # ---------- results computed after upload (analytics-v{N}-{ai|rules}.json) ----------
+    @staticmethod
+    def _check_json_name(name: str) -> None:
+        if not isinstance(name, str) or not JSON_FILE_RE.fullmatch(name):
+            raise ValueError(f"'{name}' is not a stored JSON file.")
+
+    def read_json(self, dataset_id: str, name: str) -> Optional[dict[str, Any]]:
+        """A JSON file saved with write_json, or None if there is none. Cached next to the dataset."""
+        self._check_json_name(name)
+        local = self._ensure_local(dataset_id)[1]
+        try:
+            return json.loads((local / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # not cached yet (or the folder was just evicted): ask the backend
+            pass
+        staging = self._staging_dir()
+        try:
+            part = staging / name
+            try:
+                self.backend.download(self._key(dataset_id, name), part)
+            except DatasetNotFound:
+                return None
+            data = part.read_bytes()
+            obj = json.loads(data)
+            self._cache_file(local, name, data)
+            return obj
+        finally:
+            _rmtree(staging)
+
+    def write_json(self, dataset_id: str, name: str, obj: dict[str, Any]) -> None:
+        """Save a JSON file with the dataset. On Cloud Storage this only creates it (a 412, already
+        written by another request or instance, counts as success), like every other upload."""
+        self._check_json_name(name)
+        local = self._ensure_local(dataset_id)[1]
+        data = json.dumps(obj).encode()
+        self.backend.upload_bytes(self._key(dataset_id, name), data)
+        self._cache_file(local, name, data)
+
+    @staticmethod
+    def _cache_file(folder: Path, name: str, data: bytes) -> None:
+        """Best effort: the folder may have been evicted meanwhile; the backend still has the file."""
+        try:
+            fd, part = tempfile.mkstemp(dir=folder, suffix=".part")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(part, folder / name)
+        except OSError as e:
+            log.info("Could not cache %s in %s: %s", name, folder, e)
 
     def db_path(self, dataset_id: str) -> Path:
         return self._ensure_local(dataset_id)[1] / "data.duckdb"

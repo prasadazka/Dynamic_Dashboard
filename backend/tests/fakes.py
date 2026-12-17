@@ -80,3 +80,14 @@ def _check_message(m) -> None:
 def turn(*calls: tuple[str, dict]) -> ModelTurn:
     """turn(("run_sql", {"sql": "..."})) -> ModelTurn with those tool calls."""
     return ModelTurn(calls=[ToolCall(name=n, args=a) for n, a in calls])
+
+
+class EchoNarrator(FakeLLM):
+    """Answers the analytics narrative prompt with each fact's own sentences (so every number checks out)."""
+
+    def generate_json(self, system, prompt, schema):
+        self.json_calls.append((system, prompt))
+        if self.fail_json or self.fail:
+            raise self.fail_json or self.fail
+        facts = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
+        return {"insights": [{"fact_ids": [f["id"]], "headline": "AI: " + f["headline"], "detail": f["detail"], "sentiment": "neutral"} for f in facts[:6]]}

@@ -59,17 +59,19 @@ function xFormatter(x, rows, grain) {
 // `measures`: columns formatted with `formats[column]` when given (a table mixing revenue and units),
 // otherwise with `format` (currency, percent...). `verbatim`: data values used as column names (pivoted
 // series) whose headers are shown as-is. `grains`: {column: grain} for date columns.
-export function DataTable({ columns, rows, format = null, formats = null, currency = null, measures = [], verbatim = [], grains = {} }) {
+// nowrap: cells on one line, the table scrolling sideways in its box (a preview of raw rows).
+export function DataTable({ columns, rows, format = null, formats = null, currency = null, measures = [], verbatim = [], grains = {}, nowrap = false }) {
   if (!rows?.length) return <p className="text-sm text-gray-500 py-6 text-center">No rows.</p>
   const values = (c, j) => rows.map((row) => (Array.isArray(row) ? row[j] : row?.[c]))
   const plain = columns.map((c, j) => !measures.includes(c) && isPlainIntegerColumn(c, values(c, j)))
+  const wrap = nowrap ? ' whitespace-nowrap' : ''
   return (
     <div className="overflow-auto max-h-72">
       <table className="w-full text-xs">
         <thead className="sticky top-0 bg-gray-50">
           <tr>
             {columns.map((c, j) => (
-              <th key={`${j}-${c}`} scope="col" className="text-left font-semibold text-gray-600 px-2 py-1.5 border-b border-gray-200">
+              <th key={`${j}-${c}`} scope="col" className={`text-left font-semibold text-gray-600 px-2 py-1.5 border-b border-gray-200${wrap}`}>
                 {verbatim.includes(c) ? String(c) : prettyName(c)}
               </th>
             ))}
@@ -83,7 +85,7 @@ export function DataTable({ columns, rows, format = null, formats = null, curren
                 const fmt = formats?.[c] || format
                 const isMeasure = typeof v === 'number' && fmt && measures.includes(c)
                 return (
-                  <td key={`${j}-${c}`} className={`px-2 py-1.5 text-gray-800 ${typeof v === 'number' ? 'text-right tabular-nums' : ''}`}>
+                  <td key={`${j}-${c}`} className={`px-2 py-1.5 text-gray-800${wrap} ${typeof v === 'number' ? 'text-right tabular-nums' : ''}`}>
                     {isMeasure
                       ? formatTableValue(v, { format: fmt, currency })
                       : typeof v === 'number'

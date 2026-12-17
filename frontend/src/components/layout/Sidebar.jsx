@@ -1,7 +1,8 @@
 import { useSelector } from 'react-redux'
 import { Link, useLocation } from 'react-router-dom'
-import { FiHome, FiUpload } from 'react-icons/fi'
+import { FiBarChart2, FiHome, FiUpload } from 'react-icons/fi'
 import { getTheme, gradientCss } from '../../utils/domainTheme'
+import { datasetPaths, filterSearch } from '../dataset/DatasetShell'
 
 // wide (md and up): a rail that expands in place. Narrow: an overlay drawer, inert while closed.
 const Sidebar = ({ isOpen, wide = true }) => {
@@ -11,9 +12,18 @@ const Sidebar = ({ isOpen, wide = true }) => {
   const ThemeIcon = theme.Icon
   const hidden = !wide && !isOpen
 
+  // The dataset pages keep the current filters (?f=) when on one of this dataset's pages.
+  const paths = datasetId ? datasetPaths(datasetId) : null
+  const onDataset = paths && [paths.dashboard, paths.analytics].includes(location.pathname)
+  const search = onDataset ? filterSearch(new URLSearchParams(location.search)) : ''
   const navItems = [
     { Icon: FiUpload, label: 'Upload', path: '/' },
-    ...(datasetId ? [{ Icon: FiHome, label: 'Dashboard', path: `/d/${datasetId}` }] : []),
+    ...(paths
+      ? [
+          { Icon: FiHome, label: 'Dashboard', path: paths.dashboard, search },
+          { Icon: FiBarChart2, label: 'Analytics', path: paths.analytics, search },
+        ]
+      : []),
   ]
 
   return (
@@ -47,12 +57,13 @@ const Sidebar = ({ isOpen, wide = true }) => {
         </div>
 
         <nav className="flex-1 px-2 py-4 space-y-1">
-          {navItems.map(({ Icon, label, path }) => {
+          {navItems.map(({ Icon, label, path, search: query = '' }) => {
             const active = location.pathname === path
             return (
               <Link
                 key={label}
-                to={path}
+                to={{ pathname: path, search: query }}
+                aria-current={active ? 'page' : undefined}
                 className={`relative flex items-center px-4 py-3 text-sm font-medium rounded-xl transition-all ${
                   active ? 'text-white shadow-md' : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
                 }`}
