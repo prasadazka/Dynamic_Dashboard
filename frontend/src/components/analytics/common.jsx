@@ -1,6 +1,6 @@
 // Formatting and layout helpers for the Analytics page.
 // In the analytics response, percents (pct, share, diff_pct, lift_pct, top1, top3) are fractions.
-import { formatChange, formatDate, formatValue } from '../../utils/format'
+import { formatChange, formatDate, formatPoints, formatValue } from '../../utils/format'
 
 export const UP_COLOR = '#16a34a' // green-600
 export const DOWN_COLOR = '#dc2626' // red-600
@@ -15,6 +15,21 @@ export const pct = (fraction) => (isNum(fraction) ? formatValue(fraction * 100, 
 
 // -0.18 -> "−18%", 0.097 -> "+9.7%"
 export const signedPct = (fraction) => (isNum(fraction) ? typographicMinus(formatChange(fraction * 100)) : '—')
+
+// A change of a percent measure in points, as the insights say it: 3.2 -> "+3.2 pts".
+export const signedPoints = (points) => (isNum(points) ? typographicMinus(formatPoints(points)) : '—')
+
+// A change of a measure: "+3.2 pts" for a percent measure (a - b in points), else relative ("−18%").
+export const signedChange = (measure, fraction, points) => (measure?.format === 'percent' ? signedPoints(points) : signedPct(fraction))
+
+// Good or bad news, as the insight cards judge it: measure.polarity is 1 when higher is better,
+// -1 when lower is better (costs, defects), 0 when neither.
+export function tone(n, measure) {
+  const polarity = typeof measure?.polarity === 'number' ? measure.polarity : 1
+  if (!isNum(n) || n === 0 || polarity === 0) return 'neutral'
+  return n * polarity > 0 ? 'good' : 'bad'
+}
+export const TONE_TEXT = { good: 'text-emerald-700', bad: 'text-red-700', neutral: 'text-gray-700' }
 
 // A measure value in its format ({format, currency} from the response).
 export const measureValue = (value, measure, { short = false } = {}) =>

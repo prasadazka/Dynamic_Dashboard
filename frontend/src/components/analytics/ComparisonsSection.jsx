@@ -1,5 +1,5 @@
 import { FiAlertTriangle, FiArrowDown, FiArrowUp, FiInfo } from 'react-icons/fi'
-import { Card, EmptyNote, Section, measureValue, pct, signedPct } from './common'
+import { Card, EmptyNote, Section, TONE_TEXT, measureValue, pct, signedChange, tone } from './common'
 
 const Subheading = ({ children }) => <h3 className="text-sm font-semibold text-gray-700 uppercase tracking-wide">{children}</h3>
 
@@ -48,19 +48,21 @@ const BreakdownCard = ({ breakdown, accent }) => {
 
 // ---- Gaps between groups ----
 
-const GapRow = ({ label, group, measure, high }) => {
+// A percent measure's gap is in points (avg - overall), as the insights say it; others are relative.
+const GapRow = ({ label, group, measure, high, overall }) => {
   if (!group) return null
   const Icon = high ? FiArrowUp : FiArrowDown
+  const points = typeof group.avg === 'number' && typeof overall === 'number' ? group.avg - overall : null
   return (
     <div className="flex items-start gap-2">
-      <Icon className={`w-4 h-4 mt-0.5 flex-shrink-0 ${high ? 'text-emerald-700' : 'text-red-700'}`} aria-hidden="true" />
+      <Icon className={`w-4 h-4 mt-0.5 flex-shrink-0 ${TONE_TEXT[tone(high ? 1 : -1, measure)]}`} aria-hidden="true" />
       <div className="min-w-0">
         <p className="text-[11px] text-gray-500">{label}</p>
         <p className="text-sm font-semibold text-gray-900 truncate" title={String(group.value)}>
           {String(group.value)}
         </p>
         <p className="text-xs text-gray-600 tabular-nums">
-          {measureValue(group.avg, measure)}, {signedPct(group.diff_pct)} {group.diff_pct >= 0 ? 'above' : 'below'} average
+          {measureValue(group.avg, measure)}, {signedChange(measure, group.diff_pct, points)} {group.diff_pct >= 0 ? 'above' : 'below'} average
           {typeof group.n === 'number' && <span className="text-gray-400"> · {group.n.toLocaleString()} rows</span>}
         </p>
       </div>
@@ -80,8 +82,8 @@ const GapCard = ({ gap }) => {
         {aggWord} overall: <span className="font-medium text-gray-700">{measureValue(gap.overall, measure)}</span>
       </p>
       <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <GapRow label="Highest" group={gap.high} measure={measure} high />
-        <GapRow label="Lowest" group={gap.low} measure={measure} high={false} />
+        <GapRow label="Highest" group={gap.high} measure={measure} overall={gap.overall} high />
+        <GapRow label="Lowest" group={gap.low} measure={measure} overall={gap.overall} high={false} />
       </div>
     </Card>
   )

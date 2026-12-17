@@ -1,24 +1,26 @@
 import { ResponsiveContainer, LineChart, Line, BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip } from 'recharts'
 import { FiArrowDownRight, FiArrowUpRight, FiClock, FiMinus } from 'react-icons/fi'
 import { formatValue } from '../../utils/format'
-import { Card, EmptyNote, MUTED_COLOR, Section, direction, measureValue, pct, period, periodRange, signedPct } from './common'
+import { Card, EmptyNote, MUTED_COLOR, Section, TONE_TEXT, direction, measureValue, pct, period, periodRange, signedChange, tone } from './common'
 
 const GRID = '#eef0f3'
 const AXIS = '#6b7280'
 const AVG_COLOR = '#6b7280'
 
-const ChangeStat = ({ label, change, grain }) => {
+// Coloured by whether the change is good news for this measure (a rise in defects is red).
+const ChangeStat = ({ label, change, grain, measure }) => {
   if (!change || typeof change.pct !== 'number') return null
   const dir = direction(change.pct)
   const Icon = dir === 'up' ? FiArrowUpRight : dir === 'down' ? FiArrowDownRight : FiMinus
-  const tone = dir === 'up' ? 'text-emerald-700' : dir === 'down' ? 'text-red-700' : 'text-gray-700'
+  const color = TONE_TEXT[tone(change.pct, measure)]
+  const points = typeof change.to === 'number' && typeof change.from === 'number' ? change.to - change.from : null
   return (
     <li className="rounded-xl bg-gray-50 px-3 py-2 min-w-0">
       <p className="text-[11px] font-medium text-gray-500">{label}</p>
-      <p className={`flex items-center gap-1 text-sm font-semibold tabular-nums ${tone}`}>
+      <p className={`flex items-center gap-1 text-sm font-semibold tabular-nums ${color}`}>
         <Icon className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
         <span className="whitespace-nowrap">
-          {signedPct(change.pct)} <span className="font-normal">{dir}</span>
+          {signedChange(measure, change.pct, points)} <span className="font-normal">{dir}</span>
         </span>
       </p>
       <p className="text-[11px] text-gray-500 truncate" title={periodRange(change.from_period, change.to_period, grain)}>
@@ -182,8 +184,8 @@ const TrendCard = ({ trend, accent }) => {
       )}
 
       <ul className="mt-3 grid grid-cols-2 gap-2">
-        <ChangeStat label="vs previous period" change={trend.change} grain={grain} />
-        <ChangeStat label="Over the whole range" change={trend.overall} grain={grain} />
+        <ChangeStat label="vs previous period" change={trend.change} grain={grain} measure={measure} />
+        <ChangeStat label="Over the whole range" change={trend.overall} grain={grain} measure={measure} />
         <PointStat label="Best period" point={trend.best} measure={measure} grain={grain} />
         <PointStat label="Worst period" point={trend.worst} measure={measure} grain={grain} />
       </ul>
