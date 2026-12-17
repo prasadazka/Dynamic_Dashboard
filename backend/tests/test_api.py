@@ -1,5 +1,7 @@
 import dataclasses
 import json
+import threading
+import time
 
 import duckdb
 
@@ -140,6 +142,14 @@ def test_healthz(make_client):
     assert make_client().get("/healthz").json()["status"] == "ok"
 
 
+def test_api_health_matches_healthz(make_client):
+    # Cloud Run reserves /healthz, so the deployed service is checked at /api/health.
+    client = make_client()
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json() == client.get("/healthz").json() == {"status": "ok", "version": "2.0.0", "ai": False}
+
+
 # ---------- hardening ----------
 def _busy_chat_client(make_client, **overrides):
     """A client whose chat always reaches the LLM and gets 503 (busy), so allowed calls are 503 and limited ones 429."""
@@ -263,19 +273,94 @@ def test_upload_rejects_an_oversized_content_length_before_parsing(make_client, 
     assert r.status_code == 413
 
 
-def test_upload_is_refused_while_all_upload_slots_are_busy(make_client):
-    client = make_client(max_concurrent_uploads=1)
+BUSY_UPLOADS = "The server is busy with other uploads. Please try again in a minute."
+
+
+def test_upload_waits_for_the_heavy_slot_and_503s_when_the_wait_times_out(make_client):
+    client = make_client(max_concurrent_uploads=1, upload_queue_wait_s=0.05)
     slots = client.app.state.upload_slots
     assert slots.acquire(blocking=False)
     try:
         r = _upload(client, sample_file(SAMPLE_FILES[0]))
         assert r.status_code == 503
-        assert "busy processing other uploads" in r.json()["detail"]
+        assert r.json()["detail"] == BUSY_UPLOADS
     finally:
         slots.release()
     assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 200
-    assert slots.acquire(blocking=False)  # the upload gave its slot back
-    slots.release()
+    for sem in (slots, client.app.state.pending_uploads):  # the uploads gave their slots back
+        assert sem.acquire(blocking=False)
+        sem.release()
+
+
+def test_upload_that_waits_briefly_for_the_heavy_slot_succeeds(make_client):
+    client = make_client(max_concurrent_uploads=1, upload_queue_wait_s=10)
+    slots = client.app.state.upload_slots
+    assert slots.acquire(blocking=False)
+    threading.Timer(0.3, slots.release).start()
+    assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 200
+
+
+class _BlockingPlanner(FakeLLM):
+    """Gemini stand-in whose planning call blocks until the test releases it."""
+
+    def __init__(self):
+        super().__init__(plan={})  # invalid plan -> rule-based dashboard
+        self.arrived = threading.Semaphore(0)
+        self.release = threading.Event()
+
+    def generate_json(self, system, prompt, schema):
+        self.arrived.release()
+        assert self.release.wait(30), "the test never released the planner"
+        return super().generate_json(system, prompt, schema)
+
+
+def test_second_upload_is_built_while_the_first_waits_for_gemini(make_client):
+    llm = _BlockingPlanner()
+    # A short queue wait: if planning held the heavy slot, the second upload would 503 quickly.
+    client = make_client(llm=llm, max_concurrent_uploads=1, max_pending_uploads=4, upload_queue_wait_s=0.5)
+    results: dict[str, object] = {}
+
+    def upload(key, name):
+        results[key] = _upload(client, sample_file(name))
+
+    first = threading.Thread(target=upload, args=("first", SAMPLE_FILES[0]))
+    second = threading.Thread(target=upload, args=("second", SAMPLE_FILES[1]))
+    try:
+        first.start()
+        assert llm.arrived.acquire(timeout=30), "the first upload never reached planning"
+        second.start()
+        # The second upload reaches planning only after its own heavy phase, which ran while the first was planning.
+        deadline = time.monotonic() + 30
+        reached = False
+        while not reached and second.is_alive() and time.monotonic() < deadline:
+            reached = llm.arrived.acquire(timeout=0.1)
+        assert reached or llm.arrived.acquire(timeout=0.1), f"the second upload never reached planning: {getattr(results.get('second'), 'text', None)}"
+    finally:
+        llm.release.set()
+        first.join(30)
+        second.join(30)
+    assert results["first"].status_code == 200, results["first"].text
+    assert results["second"].status_code == 200, results["second"].text
+
+
+def test_uploads_beyond_max_pending_get_503_at_once(make_client, monkeypatch):
+    client = make_client(max_pending_uploads=1, upload_queue_wait_s=60)
+    pending = client.app.state.pending_uploads
+    assert pending.acquire(blocking=False)
+
+    def no_parse(*args, **kwargs):
+        raise AssertionError("the body must not be parsed")
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr("starlette.requests.Request.form", no_parse)
+            started = time.monotonic()
+            r = _upload(client, sample_file(SAMPLE_FILES[0]))
+            assert time.monotonic() - started < 5
+        assert r.status_code == 503 and r.json()["detail"] == BUSY_UPLOADS
+    finally:
+        pending.release()
+    assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 200
 
 
 def test_upload_without_files_is_a_client_error(make_client):
@@ -326,6 +411,12 @@ def test_unknown_api_paths_are_json_404(spa_client):
         r = spa_client.get(path)
         assert r.status_code == 404, path
         assert r.headers["content-type"].startswith("application/json"), path
+
+
+def test_api_health_is_not_shadowed_by_the_spa(spa_client):
+    r = spa_client.get("/api/health")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+    assert spa_client.get("/api/healthz").status_code == 404
 
 
 def test_cors_is_off_by_default_and_configurable(make_client):
@@ -407,12 +498,14 @@ def test_upload_limit_is_checked_before_the_body_is_read(make_client, monkeypatc
 
 def test_busy_uploads_do_not_use_up_the_upload_limit(make_client):
     client = make_client(upload_per_ip_limit=1)
-    slots = client.app.state.upload_slots
-    assert slots.acquire(blocking=False)
+    pending = client.app.state.pending_uploads
+    while pending.acquire(blocking=False):  # every upload place taken
+        pass
     try:
         assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 503
     finally:
-        slots.release()
+        for _ in range(client.app.state.settings.max_pending_uploads):
+            pending.release()
     assert _upload(client, sample_file(SAMPLE_FILES[0])).status_code == 200
 
 
@@ -473,10 +566,12 @@ def test_query_endpoint_caps_measures_and_groups(make_client):
 
 
 def test_resource_settings_defaults_and_env(monkeypatch):
-    for name in ("MAX_CONCURRENT_UPLOADS", "CACHE_MAX_MB", "MAX_CONCURRENT_QUERIES", "UPLOAD_PER_IP_LIMIT", "UPLOAD_GLOBAL_LIMIT"):
+    names = ("MAX_CONCURRENT_UPLOADS", "CACHE_MAX_MB", "MAX_CONCURRENT_QUERIES", "UPLOAD_PER_IP_LIMIT", "UPLOAD_GLOBAL_LIMIT", "MAX_PENDING_UPLOADS", "UPLOAD_QUEUE_WAIT_S")
+    for name in names:
         monkeypatch.delenv(name, raising=False)
     s = Settings.from_env()
     assert (s.max_concurrent_uploads, s.cache_max_mb, s.max_concurrent_queries, s.upload_per_ip_limit, s.upload_global_limit) == (1, 256, 3, 20, 200)
+    assert (s.max_pending_uploads, s.upload_queue_wait_s) == (4, 60)
     monkeypatch.setenv("MAX_CONCURRENT_QUERIES", "5")
     monkeypatch.setenv("UPLOAD_PER_IP_LIMIT", "7")
     monkeypatch.setenv("UPLOAD_GLOBAL_LIMIT", "70")
@@ -484,3 +579,14 @@ def test_resource_settings_defaults_and_env(monkeypatch):
     assert (s.max_concurrent_queries, s.upload_per_ip_limit, s.upload_global_limit) == (5, 7, 70)
     with pytest.raises(RuntimeError):
         dataclasses.replace(s, max_concurrent_queries=0, gcs_bucket="b").check()
+
+
+def test_upload_queue_settings_from_env_and_checks(monkeypatch):
+    monkeypatch.setenv("MAX_PENDING_UPLOADS", "6")
+    monkeypatch.setenv("UPLOAD_QUEUE_WAIT_S", "2.5")
+    s = Settings.from_env()
+    assert (s.max_pending_uploads, s.upload_queue_wait_s) == (6, 2.5)
+    for bad in ({"max_pending_uploads": 0}, {"max_concurrent_uploads": 3, "max_pending_uploads": 2}, {"upload_queue_wait_s": -1}):
+        with pytest.raises(RuntimeError):
+            dataclasses.replace(s, gcs_bucket="b", **bad).check()
+    dataclasses.replace(s, gcs_bucket="b", max_concurrent_uploads=2, max_pending_uploads=2, upload_queue_wait_s=0).check()

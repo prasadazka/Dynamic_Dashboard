@@ -1,12 +1,14 @@
-"""DatasetService: upload -> ingest -> profile -> plan -> execute -> store; then dashboard, query and chat."""
+"""DatasetService: upload -> ingest -> profile -> build -> plan -> execute -> store; then dashboard, query and chat."""
 from __future__ import annotations
 
 import datetime as dt
+import gc
 import logging
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, ContextManager, Optional
 
 from .chat import ChatResult, answer_question
 from .db import build_database, open_readonly, run_query
@@ -46,19 +48,24 @@ class DatasetService:
         self.max_rows = max_rows
 
     # ---------- upload ----------
-    def create(self, files: list[tuple[str, bytes]]) -> dict[str, Any]:
-        """Process an upload end to end. Raises IngestError for unusable files."""
+    def create(self, files: list[tuple[str, bytes]], *, heavy_slot: Optional[ContextManager[Any]] = None) -> dict[str, Any]:
+        """Process an upload end to end. Raises IngestError for unusable files.
+
+        heavy_slot, if given, is held only while the DataFrames exist (reading, profiling and building
+        the DuckDB file): the memory-heavy part. Planning with Gemini, which can take half a minute,
+        and the dashboard queries (bounded by db's query slots) run after it is released.
+        """
         started = time.monotonic()
-        ingest = ingest_files(files, max_tables=self.max_tables, max_rows=self.max_rows)
-        profile = profile_dataset(ingest.tables)
-        plan, notes = plan_dashboard(profile, self.llm)
-        dataset_id = new_dataset_id()
         with tempfile.TemporaryDirectory() as tmp:
             db_file = Path(tmp) / "data.duckdb"
-            build_database(db_file, ingest.tables)
+            with heavy_slot if heavy_slot is not None else nullcontext():
+                profile, warnings = self._build(files, db_file)
+                gc.collect()  # free the DataFrames now, even if pandas left reference cycles, before the slot is released
+            plan, notes = plan_dashboard(profile, self.llm)
             with open_readonly(db_file) as con:
                 dashboard = execute_dashboard(con, profile, plan)
                 options = filter_options(con, profile, plan)
+            dataset_id = new_dataset_id()
             meta = {
                 "id": dataset_id,
                 "created_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -66,7 +73,7 @@ class DatasetService:
                 "domain": plan.domain,
                 "summary": plan.summary,
                 "files": [name for name, _ in files],
-                "warnings": ingest.warnings,
+                "warnings": warnings,
                 "notes": notes,
                 "profile": profile.model_dump(mode="json"),
                 "plan": plan.model_dump(mode="json", by_alias=True, exclude_none=True),
@@ -76,6 +83,13 @@ class DatasetService:
             self.store.save(dataset_id, files, db_file, meta)
         log.info("Dataset %s: %d tables, %d links in %.1fs; notes=%s", dataset_id, len(profile.tables), len(profile.links), time.monotonic() - started, notes)
         return self.get(dataset_id)
+
+    def _build(self, files: list[tuple[str, bytes]], db_file: Path) -> tuple[DatasetProfile, list[str]]:
+        """Read the files, profile them and write db_file. The DataFrames live only inside this call."""
+        ingest = ingest_files(files, max_tables=self.max_tables, max_rows=self.max_rows)
+        profile = profile_dataset(ingest.tables)
+        build_database(db_file, ingest.tables)
+        return profile, ingest.warnings
 
     # ---------- read ----------
     def _profile(self, dataset_id: str) -> DatasetProfile:

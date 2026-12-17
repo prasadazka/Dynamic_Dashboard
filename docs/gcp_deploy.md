@@ -33,13 +33,18 @@ dataset link stops working after 30 days.
 
 `deploy.yml` deploys with 2 GiB of memory, 1 CPU, a 300 s request timeout, at most
 5 instances and up to 40 requests at once per instance (Cloud Run's default is 80).
-Either is fine: the app limits itself with slots (`MAX_CONCURRENT_UPLOADS`,
-`MAX_CONCURRENT_QUERIES`) and answers 503 "busy" when they are full, rather than
-running out of memory.
+Either is fine: the app limits itself with slots and answers 503 "busy" rather than
+running out of memory. `MAX_PENDING_UPLOADS` caps the uploads in progress (a fifth one
+gets 503 at once). Of those, `MAX_CONCURRENT_UPLOADS` may be in the memory-heavy phase
+(reading, profiling, building the database); the others wait for a slot for up to
+`UPLOAD_QUEUE_WAIT_S` seconds, then get 503. Planning with Gemini runs after the heavy
+phase, so a second upload is built while the first one waits for Gemini.
+`MAX_CONCURRENT_QUERIES` caps DuckDB queries.
 
-Keep `--memory 2Gi`: the memory budget in `backend/config.py` (one upload, three
-queries, the dataset cache in `/tmp`, which Cloud Run keeps in memory, and Python)
-adds up to about 1.9 GB with the defaults. Raise `MAX_CONCURRENT_UPLOADS`,
+Keep `--memory 2Gi`: the memory budget in `backend/config.py` (one upload in its heavy
+phase, three more uploads in progress, three queries, the dataset cache in `/tmp`, which
+Cloud Run keeps in memory, and Python) adds up to about 2.1 GB of the 2 GiB (2.15 GB)
+with the defaults. Raise `MAX_CONCURRENT_UPLOADS`, `MAX_PENDING_UPLOADS`,
 `MAX_CONCURRENT_QUERIES` or `CACHE_MAX_MB` only together with the memory.
 
 ## Environment variables
@@ -86,7 +91,9 @@ above uses the default on Cloud Run.
 | `UPLOAD_PER_IP_LIMIT` | `20` | Uploads per visitor per hour |
 | `UPLOAD_GLOBAL_LIMIT` | `200` | Uploads per instance per hour |
 | `TRUSTED_PROXY_HOPS` | `1` | Proxies that append to `X-Forwarded-For`; the rate limits use the address they added |
-| `MAX_CONCURRENT_UPLOADS` | `1` | Uploads processed at once per instance (one near `MAX_UPLOAD_MB` needs ~640 MB); more get 503 |
+| `MAX_CONCURRENT_UPLOADS` | `1` | Uploads in the memory-heavy phase at once per instance (one near `MAX_UPLOAD_MB` needs ~640 MB); others wait for a slot |
+| `MAX_PENDING_UPLOADS` | `4` | Uploads in progress at once per instance (receiving, waiting, building, planning); more get 503 at once |
+| `UPLOAD_QUEUE_WAIT_S` | `60` | Seconds an upload waits for a heavy-phase slot before it gets 503 |
 | `MAX_CONCURRENT_QUERIES` | `3` | DuckDB queries at once per instance (up to 256 MB each); one that waits over 10 s gets 503 |
 | `CORS_ORIGINS` | empty | Comma-separated origins allowed to call the API from another site. Empty: no CORS headers (the SPA is same-origin) |
 | `LOG_LEVEL` | `INFO` | Python log level |
@@ -111,8 +118,11 @@ and `backend/.env.example`) and re-run the chat eval (see `README.md`).
 
 ```bash
 URL=$(gcloud run services describe savant-ai --region us-central1 --format='value(status.url)')
-curl -s $URL/healthz        # {"status":"ok","version":"2.0.0","ai":true}
+curl -s $URL/api/health     # {"status":"ok","version":"2.0.0","ai":true}
 ```
+
+Use `/api/health`, not `/healthz`: Cloud Run reserves `/healthz` and answers it with
+Google's own 404 page, so the request never reaches the app. (`/healthz` still works locally.)
 
 Then upload a file from `sample_data/` in the browser and ask the chatbot a question.
 

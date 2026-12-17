@@ -45,7 +45,7 @@ Try it with the files in `sample_data/` (also downloadable from the upload page)
 - **AI:** Gemini runs on Vertex AI with Application Default Credentials. Without them
   Gemini is off or its calls fail: dashboards fall back to the rule-based plan and the
   chatbot is unavailable. Set `AI_ENABLED=false` to run without Gemini on purpose;
-  `curl -s localhost:8000/healthz` shows `"ai":false` then.
+  `curl -s localhost:8000/api/health` shows `"ai":false` then.
 - **Credentials:** either run `gcloud auth application-default login` with an account that
   can use Vertex AI in the project, or point `GOOGLE_APPLICATION_CREDENTIALS` at a
   service-account key, e.g. `GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json`.
@@ -77,7 +77,9 @@ The Cloud Run values are in `docs/gcp_deploy.md`.
 | `UPLOAD_PER_IP_LIMIT` | `20` | Uploads per visitor per hour |
 | `UPLOAD_GLOBAL_LIMIT` | `200` | Uploads per instance per hour |
 | `TRUSTED_PROXY_HOPS` | `1` | Proxies that append to `X-Forwarded-For` (Cloud Run: 1; behind an external load balancer: 2) |
-| `MAX_CONCURRENT_UPLOADS` | `1` | Uploads processed at once; more get 503 "busy" |
+| `MAX_CONCURRENT_UPLOADS` | `1` | Uploads in the memory-heavy phase at once (reading, profiling, building the database); others wait for a slot |
+| `MAX_PENDING_UPLOADS` | `4` | Uploads in progress at once (receiving, waiting, building, planning with Gemini); more get 503 "busy" at once |
+| `UPLOAD_QUEUE_WAIT_S` | `60` | Seconds an upload waits for a heavy-phase slot before it gets 503 "busy" |
 | `MAX_CONCURRENT_QUERIES` | `3` | DuckDB queries at once; one that waits over 10 s gets 503 "busy" |
 | `CORS_ORIGINS` | empty | Origins allowed to call the API from another site. Empty: no CORS (Vite proxies `/api` in development) |
 | `LOG_LEVEL` | `INFO` | Python log level |
@@ -95,3 +97,4 @@ The chat eval needs a server with Gemini enabled and a high question cap
 ## Deploy
 
 Every push to `main` deploys to Cloud Run (`.github/workflows/deploy.yml`). See `docs/gcp_deploy.md`.
+Check a deployed service with `curl -s $URL/api/health`.

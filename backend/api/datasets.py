@@ -1,15 +1,18 @@
 """HTTP API for datasets.
 
 Endpoints are sync (def) so FastAPI runs them in its thread pool, except upload: it checks the
-size, takes an upload slot and checks the hourly upload limit before the multipart body is read,
-then processes in the pool. Busy queries (503), storage and database failures are mapped to
-clean JSON errors in main.py.
+size, takes a place among the uploads in progress (MAX_PENDING_UPLOADS, else 503 at once) and
+checks the hourly upload limit before the multipart body is read, then processes in the pool.
+There the memory-heavy part (reading, profiling, building DuckDB) waits up to UPLOAD_QUEUE_WAIT_S
+for a heavy slot (MAX_CONCURRENT_UPLOADS, else 503); planning with Gemini runs after the slot is
+released. Busy queries (503), storage and database failures are mapped to clean JSON errors in main.py.
 """
 from __future__ import annotations
 
 import json
 import logging
-from typing import Annotated, Any, Optional
+from contextlib import contextmanager
+from typing import Annotated, Any, Iterator, Optional
 
 import duckdb
 from fastapi import APIRouter, HTTPException, Request
@@ -32,6 +35,7 @@ MAX_FILTER_VALUES = 100
 MAX_FILTERS_PARAM_CHARS = 8000
 MULTIPART_SLACK_BYTES = 1024 * 1024  # boundaries and part headers on top of the file bytes
 MAX_QUERY_ITEMS = 10  # measures, and group_by, of one POST /query
+UPLOADS_BUSY = "The server is busy with other uploads. Please try again in a minute."
 
 
 def _check_filter(f: Filter) -> Filter:
@@ -110,11 +114,11 @@ async def upload(request: Request):
     if declared > max_body:
         raise too_large
 
-    slots = request.app.state.upload_slots
-    if not slots.acquire(blocking=False):
-        raise HTTPException(503, "The server is busy processing other uploads. Please try again in a minute.")
+    pending = request.app.state.pending_uploads  # bounds the bodies held while uploads wait or plan
+    if not pending.acquire(blocking=False):
+        raise HTTPException(503, UPLOADS_BUSY)
     try:
-        # After the slot (a busy server doesn't use up the visitor's uploads), before the body is read.
+        # After admission (a busy server doesn't use up the visitor's uploads), before the body is read.
         if not request.app.state.upload_limiter.allow(_client_ip(request)):
             raise HTTPException(429, "Too many uploads. Please try again later.")
         received = 0
@@ -140,6 +144,18 @@ async def upload(request: Request):
         finally:
             await form.close()
     finally:
+        pending.release()
+
+
+@contextmanager
+def _heavy_slot(request: Request) -> Iterator[None]:
+    """One of the MAX_CONCURRENT_UPLOADS slots for the memory-heavy phase, waited for in this worker thread."""
+    slots = request.app.state.upload_slots
+    if not slots.acquire(timeout=request.app.state.settings.upload_queue_wait_s):
+        raise HTTPException(503, UPLOADS_BUSY)
+    try:
+        yield
+    finally:
         slots.release()
 
 
@@ -152,8 +168,10 @@ def _process_upload(request: Request, files: list[UploadFile], limit: int, too_l
         if total > limit:
             raise too_large
         received.append((f.filename or "upload.csv", data))
+    for f in files:  # drop the spooled copies (in /tmp, which is memory on Cloud Run) before waiting
+        f.file.close()
     try:
-        return _service(request).create(received)
+        return _service(request).create(received, heavy_slot=_heavy_slot(request))
     except IngestError as e:
         raise HTTPException(400, str(e)) from e
 
