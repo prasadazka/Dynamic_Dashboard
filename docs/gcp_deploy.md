@@ -1,97 +1,128 @@
 # Deploying to GCP Cloud Run
 
-The backend reads config from environment variables via `backend/config.py`.
-In production, **do not ship a `.env` file** — Cloud Run injects env vars
-directly, and the secret comes from GCP Secret Manager.
+Savant AI runs as one Cloud Run service (`savant-ai`) in project `dynamicai-496506`,
+region `us-central1`. Every push to `main` builds the image and deploys it
+(`.github/workflows/deploy.yml`). There are no API keys: the service account
+authenticates to Vertex AI (Gemini) and Cloud Storage.
 
-## 1. One-time GCP setup
-
-```bash
-# Set your project
-gcloud config set project YOUR_PROJECT_ID
-
-# Enable required APIs
-gcloud services enable \
-  run.googleapis.com \
-  secretmanager.googleapis.com \
-  cloudbuild.googleapis.com \
-  artifactregistry.googleapis.com
-```
-
-## 2. Store the Groq key in Secret Manager
+## One-time setup
 
 ```bash
-# Create the secret (one time)
-printf "YOUR_REAL_GROQ_KEY" | gcloud secrets create GROQ_API_KEY \
-  --data-file=- \
-  --replication-policy=automatic
+PROJECT=dynamicai-496506
+SA=183254474663-compute@developer.gserviceaccount.com   # Cloud Run runtime service account
 
-# To rotate later, add a new version:
-printf "NEW_KEY" | gcloud secrets versions add GROQ_API_KEY --data-file=-
+# Gemini on Vertex AI (enabled 2026-12-16). The runtime service account has roles/editor,
+# which already covers Vertex AI and Cloud Storage; the grants below make the need explicit.
+gcloud services enable aiplatform.googleapis.com --project $PROJECT
+gcloud projects add-iam-policy-binding $PROJECT \
+  --member="serviceAccount:$SA" --role="roles/aiplatform.user" --condition=None
+
+# Dataset bucket, deleted after 30 days
+gcloud storage buckets create gs://dynamicai-496506-savant-datasets \
+  --project $PROJECT --location us-central1 --uniform-bucket-level-access
+gcloud storage buckets update gs://dynamicai-496506-savant-datasets \
+  --lifecycle-file=docs/bucket-lifecycle.json
+gcloud storage buckets add-iam-policy-binding gs://dynamicai-496506-savant-datasets \
+  --member="serviceAccount:$SA" --role="roles/storage.objectAdmin"
 ```
 
-Grant the Cloud Run service account read access:
+`docs/bucket-lifecycle.json` deletes every object 30 days after it was written, so a
+dataset link stops working after 30 days.
+
+## Service settings
+
+`deploy.yml` deploys with 2 GiB of memory, 1 CPU, a 300 s request timeout, at most
+5 instances and up to 40 requests at once per instance (Cloud Run's default is 80).
+Either is fine: the app limits itself with slots (`MAX_CONCURRENT_UPLOADS`,
+`MAX_CONCURRENT_QUERIES`) and answers 503 "busy" when they are full, rather than
+running out of memory.
+
+Keep `--memory 2Gi`: the memory budget in `backend/config.py` (one upload, three
+queries, the dataset cache in `/tmp`, which Cloud Run keeps in memory, and Python)
+adds up to about 1.9 GB with the defaults. Raise `MAX_CONCURRENT_UPLOADS`,
+`MAX_CONCURRENT_QUERIES` or `CACHE_MAX_MB` only together with the memory.
+
+## Environment variables
+
+Set in `deploy.yml` with `--set-env-vars`:
+
+| Variable | Value on Cloud Run |
+|---|---|
+| `GCS_BUCKET` | `dynamicai-496506-savant-datasets` (required: on Cloud Run the app refuses to start without it) |
+| `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` |
+| `VERTEX_LOCATION` | `global` |
+| `GOOGLE_CLOUD_PROJECT` | `dynamicai-496506` |
+| `TRUSTED_PROXY_HOPS` | `1` (the `*.run.app` URL; use `2` behind an external HTTPS load balancer) |
+
+The value uses gcloud's `^@^` delimiter syntax because `GEMINI_MODELS` contains a
+comma. `--set-env-vars` replaces every plain environment variable of the service, so a
+variable set by hand in the console is removed by the next deploy: change settings in
+`deploy.yml`. Check names against `backend/config.py`: a misspelled variable is
+silently ignored.
+
+`--remove-secrets GROQ_API_KEY` removes the old chatbot's secret-backed variable,
+which `--set-env-vars` does not touch. Keep the secret itself in Secret Manager until
+the new version has run well for a week: older revisions still reference it, so a
+rollback to one of them needs it.
+
+Every variable `backend/config.py` reads, with its default. Anything not in the table
+above uses the default on Cloud Run.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GCS_BUCKET` | empty | Bucket for datasets. Empty: datasets are stored under `DATA_DIR` (development only; required on Cloud Run) |
+| `DATA_DIR` | `backend/local_data` | Local dataset store when `GCS_BUCKET` is empty |
+| `CACHE_DIR` | `<system temp dir>/savant-cache` (`/tmp/savant-cache` on Cloud Run) | Local copies of recently used datasets |
+| `CACHE_MAX_MB` | `256` | Cache size cap (also at most 20 datasets). On Cloud Run it counts against memory |
+| `AI_ENABLED` | `true` | `false`: no Gemini; rule-based dashboards, chat disabled |
+| `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` | Preferred model first. A model that returns 403 or 404 is skipped for the life of the process |
+| `GOOGLE_CLOUD_PROJECT` | unset | Vertex AI project. Unset: the project of the Application Default Credentials |
+| `VERTEX_LOCATION` | `global` | Gemini 3.x and 4 models are served from `global` only (`us-central1` returns 404) |
+| `MAX_UPLOAD_MB` | `30` | Upload size limit (Cloud Run's request limit is 32 MB) |
+| `MAX_SHEETS` | `30` | Tables (CSV files plus Excel sheets) per upload |
+| `MAX_ROWS` | `500000` | Rows per table (CSV file or Excel sheet) |
+| `CHAT_PER_IP_LIMIT` | `30` | Chat questions per visitor per hour |
+| `CHAT_GLOBAL_LIMIT` | `400` | Chat questions per instance per hour |
+| `UPLOAD_PER_IP_LIMIT` | `20` | Uploads per visitor per hour |
+| `UPLOAD_GLOBAL_LIMIT` | `200` | Uploads per instance per hour |
+| `TRUSTED_PROXY_HOPS` | `1` | Proxies that append to `X-Forwarded-For`; the rate limits use the address they added |
+| `MAX_CONCURRENT_UPLOADS` | `1` | Uploads processed at once per instance (one near `MAX_UPLOAD_MB` needs ~640 MB); more get 503 |
+| `MAX_CONCURRENT_QUERIES` | `3` | DuckDB queries at once per instance (up to 256 MB each); one that waits over 10 s gets 503 |
+| `CORS_ORIGINS` | empty | Comma-separated origins allowed to call the API from another site. Empty: no CORS headers (the SPA is same-origin) |
+| `LOG_LEVEL` | `INFO` | Python log level |
+
+The rate limits are kept in memory per instance, so with 5 instances the service-wide
+caps are up to 5 times the `*_GLOBAL_LIMIT` values.
+
+Set by the platform, not by you: `K_SERVICE` (Cloud Run sets it; the app then applies
+the production checks above and turns off `/docs`) and `PORT` (the container listens
+on it; the image defaults to 8080).
+
+## Models
+
+`gemini-4-argon` first, `gemini-3.8-flash` as fallback, location `global` (the newer
+models return 404 in `us-central1`). On 2026-12-16 the live chat eval scored 38/38 with
+`gemini-4-argon` and 37/38 with `gemini-3.8-flash` (one Vertex timeout).
+`gemini-4-neon` returned 403: it needs a billing tier this project lacks. To change
+models, edit `GEMINI_MODELS` in `deploy.yml` (and the default in `backend/config.py`
+and `backend/.env.example`) and re-run the chat eval (see `README.md`).
+
+## Checks after a deploy
 
 ```bash
-PROJECT_NUMBER=$(gcloud projects describe YOUR_PROJECT_ID --format='value(projectNumber)')
-gcloud secrets add-iam-policy-binding GROQ_API_KEY \
-  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
-  --role="roles/secretmanager.secretAccessor"
+URL=$(gcloud run services describe savant-ai --region us-central1 --format='value(status.url)')
+curl -s $URL/healthz        # {"status":"ok","version":"2.0.0","ai":true}
 ```
 
-## 3. Build and deploy
+Then upload a file from `sample_data/` in the browser and ask the chatbot a question.
+
+If the new revision does not start, read its logs
+(`gcloud run services logs read savant-ai --region us-central1`). A missing
+`GCS_BUCKET` stops startup with "GCS_BUCKET is not set".
+
+## Rollback
 
 ```bash
-# From the repo root
-gcloud run deploy adaptive-data-platform \
-  --source . \
-  --region us-central1 \
-  --allow-unauthenticated \
-  --memory 1Gi \
-  --cpu 1 \
-  --timeout 300 \
-  --set-env-vars "GROQ_MODEL=llama-3.3-70b-versatile,DEBUG=False,LOG_LEVEL=INFO" \
-  --update-secrets "GROQ_API_KEY=GROQ_API_KEY:latest"
+gcloud run revisions list --service savant-ai --region us-central1
+gcloud run services update-traffic savant-ai --region us-central1 --to-revisions REVISION=100
 ```
-
-What each flag does:
-- `--set-env-vars` — non-secret config, visible in the console
-- `--update-secrets` — pulls the named Secret Manager secret and exposes it as
-  an env var named `GROQ_API_KEY`. The app code is unchanged — `os.environ`
-  sees it like any other variable.
-- `--memory 1Gi` — pandas + LangChain need headroom; bump higher for big CSVs.
-
-## 4. Updating env vars without redeploying code
-
-```bash
-# Change the model
-gcloud run services update adaptive-data-platform \
-  --region us-central1 \
-  --set-env-vars "GROQ_MODEL=llama-3.1-8b-instant"
-
-# Point to a new secret version
-gcloud run services update adaptive-data-platform \
-  --region us-central1 \
-  --update-secrets "GROQ_API_KEY=GROQ_API_KEY:2"
-```
-
-## 5. Verify
-
-```bash
-SERVICE_URL=$(gcloud run services describe adaptive-data-platform \
-  --region us-central1 --format='value(status.url)')
-curl "${SERVICE_URL}/docs"   # FastAPI Swagger UI
-```
-
-## Notes
-
-- **`.env` is not deployed.** `config.py` already falls back to system env
-  vars when no file is found — Cloud Run's injected vars work directly.
-- **Frontend** is currently wired to `/api` via the Vite dev proxy. For
-  production you either need to (a) serve the built frontend from the same
-  Cloud Run service (FastAPI `StaticFiles`), or (b) host it on Firebase
-  Hosting and add a rewrite to the Cloud Run service. That's separate from
-  this `.env` setup.
-- **CORS** in `backend/main.py` is currently `allow_origins=["*"]` with
-  `allow_credentials=True` — browsers reject that combo. Before going live,
-  restrict origins to your frontend domain.

@@ -1,107 +1,97 @@
-# How to Run the Adaptive Data Intelligence Platform
+# Savant AI
 
-This guide will help you set up and run both the frontend and backend components of the platform.
+Upload CSV or Excel files and get a dashboard and a chatbot for your data. Related sheets
+(orders and customers, employees and departments) are linked automatically. Every number in
+the dashboard and in chat answers is calculated by DuckDB from the uploaded data; Gemini only
+plans the dashboard and writes the SQL.
 
-## Prerequisites
+Design: `docs/superpowers/specs/2026-12-16-dynamic-dashboard-design.md`.
 
-- Node.js (v16+ recommended)
-- Python (v3.8+ recommended)
-- pip (Python package manager)
-- Groq API key (for LLM integration - see docs/groq_setup.md)
+## How it works
 
-## Backend Setup
+1. **Ingest:** each CSV and each Excel sheet becomes a DuckDB table (`backend/datasets/ingest.py`).
+2. **Profile:** column roles (id, date, measure, dimension, text), hints (currency, percent,
+   rating) and links between tables, by rules (`profile.py`, `links.py`).
+3. **Plan:** Gemini reads the profile (not the rows) and returns KPIs and charts as structured
+   queries; invalid items are dropped and a rule-based plan fills gaps (`plan.py`).
+4. **Execute:** queries are compiled to SQL and run in DuckDB (`query.py`, `execute.py`).
+5. **Chat:** Gemini calls a read-only `run_sql` tool until it can answer (`chat.py`, `sql_guard.py`).
 
-1. Navigate to the backend directory:
-   ```
-   cd C:\Users\DELL\OneDrive\Desktop\DASHBOARD\backend
-   ```
+Datasets are stored in Cloud Storage (`store.py`) and opened by link: `/d/<id>`. They are
+deleted after 30 days. There is no login: anyone with a link can see that dataset.
 
-2. Create a virtual environment (optional but recommended):
-   ```
-   python -m venv venv
-   ```
+## Run locally
 
-3. Activate the virtual environment:
-   - On Windows:
-     ```
-     venv\Scripts\activate
-     ```
-   - On macOS/Linux:
-     ```
-     source venv/bin/activate
-     ```
+Requires Python 3.11 and Node 20.
 
-4. Install dependencies:
-   ```
-   pip install -r requirements.txt
-   ```
+```bash
+# Backend (from the repo root)
+python -m venv .venv
+.venv/Scripts/pip install -r backend/requirements-dev.txt      # macOS/Linux: .venv/bin/pip
+cp backend/.env.example backend/.env
+gcloud auth application-default login                           # for Gemini; or set AI_ENABLED=false
+.venv/Scripts/python -m uvicorn backend.main:create_app --factory --reload --port 8000
 
-5. Set up the Groq API (optional but recommended for chat functionality):
-   - Create a .env file with your Groq API key:
-     ```
-     GROQ_API_KEY=your_api_key_here
-     ```
-   - Or set environment variable directly:
-     - Windows: `set GROQ_API_KEY=your_api_key_here`
-     - macOS/Linux: `export GROQ_API_KEY=your_api_key_here`
-
-6. Test the Groq API connection (optional):
-   ```
-   python test_groq_api.py
-   ```
-
-7. Start the backend server:
-   ```
-   uvicorn main:app --reload
-   ```
-
-The backend API will be running at `http://localhost:8000`.
-
-## Frontend Setup
-
-1. Navigate to the frontend directory:
-   ```
-   cd C:\Users\DELL\OneDrive\Desktop\DASHBOARD\frontend
-   ```
-
-2. Install dependencies:
-   ```
-   npm install
-   ```
-
-3. Start the development server:
-   ```
-   npm run dev
-   ```
-
-The frontend application will be running at `http://localhost:5173`.
-
-## Using the Platform
-
-1. Open your browser and go to `http://localhost:5173`
-2. Upload a CSV file using the upload interface
-3. The system will automatically detect the domain/industry of your data
-4. Explore the generated dashboard with metrics and visualizations
-5. Use the chat interface to ask questions about your data
-
-## Available Sample Data
-
-You can use the sample retail data file located at:
-```
-C:\Users\DELL\OneDrive\Desktop\retail_sales_data.csv
+# Frontend (another terminal)
+cd frontend && npm install && npm run dev                      # http://localhost:5173
 ```
 
-This file contains retail transaction data that the system will recognize and analyze appropriately.
+Try it with the files in `sample_data/` (also downloadable from the upload page).
 
-## LLM Integration
+`create_app` is a factory, so uvicorn needs `--factory`. In development:
 
-The platform uses Groq's LLaMa 3 model for natural language understanding and data chat capabilities. If the Groq API key is not provided, the system will fall back to basic, predefined responses.
+- **Storage:** with `GCS_BUCKET` empty (the default) datasets are stored on disk under
+  `DATA_DIR` (`backend/local_data`), and no Cloud Storage credentials are needed.
+- **AI:** Gemini runs on Vertex AI with Application Default Credentials. Without them
+  Gemini is off or its calls fail: dashboards fall back to the rule-based plan and the
+  chatbot is unavailable. Set `AI_ENABLED=false` to run without Gemini on purpose;
+  `curl -s localhost:8000/healthz` shows `"ai":false` then.
+- **Credentials:** either run `gcloud auth application-default login` with an account that
+  can use Vertex AI in the project, or point `GOOGLE_APPLICATION_CREDENTIALS` at a
+  service-account key, e.g. `GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json`.
+  Keep the key file outside the repository and never commit it. Set
+  `GOOGLE_CLOUD_PROJECT` if the credentials' default project is not the one to bill.
+- **Settings** are read from the environment and from `backend/.env` (real environment
+  variables win). `backend/.env` is gitignored; never commit it.
 
-For more information about setting up the Groq API integration, see the detailed guide in `docs/groq_setup.md`.
+### Settings
 
-## Troubleshooting
+All settings, with their defaults (`backend/config.py`; commented in `backend/.env.example`).
+The Cloud Run values are in `docs/gcp_deploy.md`.
 
-- If the backend fails to start, ensure all dependencies are installed and there are no port conflicts
-- If the frontend fails to connect to the backend, check that the backend is running and the proxy is correctly configured in `vite.config.js`
-- If file upload fails, check the file format (only CSV is supported) and ensure the backend has write permissions to the uploads directory
-- If the chat functionality returns basic responses, ensure your Groq API key is properly configured
+| Variable | Default | Meaning |
+|---|---|---|
+| `GCS_BUCKET` | empty | Bucket for datasets. Empty: store under `DATA_DIR`. Required on Cloud Run |
+| `DATA_DIR` | `backend/local_data` | Local dataset store when `GCS_BUCKET` is empty |
+| `CACHE_DIR` | `<system temp dir>/savant-cache` | Local copies of recently used datasets |
+| `CACHE_MAX_MB` | `256` | Cache size cap (also at most 20 datasets) |
+| `AI_ENABLED` | `true` | `false`: rule-based dashboards, chat disabled |
+| `GEMINI_MODELS` | `gemini-4-argon,gemini-3.8-flash` | Preferred model first; one that returns 403 or 404 is skipped |
+| `GOOGLE_CLOUD_PROJECT` | unset | Vertex AI project. Unset: the credentials' project |
+| `VERTEX_LOCATION` | `global` | Gemini 3.x and 4 models are served from `global` only |
+| `MAX_UPLOAD_MB` | `30` | Upload size limit |
+| `MAX_SHEETS` | `30` | Tables (CSV files plus Excel sheets) per upload |
+| `MAX_ROWS` | `500000` | Rows per table |
+| `CHAT_PER_IP_LIMIT` | `30` | Chat questions per visitor per hour |
+| `CHAT_GLOBAL_LIMIT` | `400` | Chat questions per instance per hour |
+| `UPLOAD_PER_IP_LIMIT` | `20` | Uploads per visitor per hour |
+| `UPLOAD_GLOBAL_LIMIT` | `200` | Uploads per instance per hour |
+| `TRUSTED_PROXY_HOPS` | `1` | Proxies that append to `X-Forwarded-For` (Cloud Run: 1; behind an external load balancer: 2) |
+| `MAX_CONCURRENT_UPLOADS` | `1` | Uploads processed at once; more get 503 "busy" |
+| `MAX_CONCURRENT_QUERIES` | `3` | DuckDB queries at once; one that waits over 10 s gets 503 "busy" |
+| `CORS_ORIGINS` | empty | Origins allowed to call the API from another site. Empty: no CORS (Vite proxies `/api` in development) |
+| `LOG_LEVEL` | `INFO` | Python log level |
+
+## Tests
+
+```bash
+.venv/Scripts/python -m pytest                                  # 500+ unit and API tests, no network
+.venv/Scripts/python -m backend.scripts.eval_chat --url http://localhost:8000 --runs 3
+```
+
+The chat eval needs a server with Gemini enabled and a high question cap
+(`CHAT_PER_IP_LIMIT=1000 CHAT_GLOBAL_LIMIT=5000`).
+
+## Deploy
+
+Every push to `main` deploys to Cloud Run (`.github/workflows/deploy.yml`). See `docs/gcp_deploy.md`.
