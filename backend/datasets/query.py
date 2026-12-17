@@ -333,6 +333,41 @@ def compile_query(q: Query, profile: DatasetProfile, extra_filters: list[Filter]
     return Compiled(sql=sql, params=params, groups=groups, measures=measures, skipped_filters=skipped)
 
 
+@dataclass
+class Source:
+    """FROM and WHERE of a filtered row set of `base` (alias t0), for SQL compile_query can't express."""
+
+    from_sql: str
+    where: list[str]
+    params: list[Any]
+    skipped_filters: list[Filter]
+
+    def where_sql(self, *extra: str) -> str:
+        parts = self.where + list(extra)
+        return " WHERE " + " AND ".join(f"({w})" for w in parts) if parts else ""
+
+
+def compile_source(base: str, profile: DatasetProfile, filters: list[Filter] | tuple = (), columns: list[str] | tuple = ()) -> tuple[Source, list[str]]:
+    """(source, column expressions): `columns` (refs) as t0/t1... expressions, with the same
+    automatic joins and filter handling as compile_query (unreachable filters are skipped)."""
+    if profile.table(base) is None:
+        raise QueryError(f"Unknown table '{base}'.")
+    joins = _Joins(profile, base)
+    exprs = []
+    for ref in columns:
+        alias, col = joins.resolve(ref)
+        exprs.append(f"{alias}.{quote(col.name)}")
+    params: list[Any] = []
+    where: list[str] = []
+    skipped: list[Filter] = []
+    for f in filters:
+        try:
+            where.append(_filter_sql(f, joins, params))
+        except QueryError:
+            skipped.append(f)
+    return Source(from_sql=joins.from_sql(), where=where, params=params, skipped_filters=skipped), exprs
+
+
 _AGG_WORDS = {
     "sum": "Total",
     "avg": "Average",
