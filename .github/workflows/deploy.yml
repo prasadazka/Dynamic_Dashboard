@@ -44,6 +44,9 @@ jobs:
       - name: Push image
         run: docker push "${IMAGE_URI}"
 
+      # Settings: see docs/gcp_deploy.md. "^@^" makes "@" the separator, because
+      # GEMINI_MODELS contains a comma. --set-env-vars replaces all plain env vars;
+      # --remove-secrets drops the old secret-backed variable, which it does not touch.
       - name: Deploy to Cloud Run
         run: |
           gcloud run deploy "${SERVICE_NAME}" \
@@ -51,13 +54,13 @@ jobs:
             --region "${GCP_REGION}" \
             --platform managed \
             --allow-unauthenticated \
-            --memory 1Gi \
+            --memory 2Gi \
             --cpu 1 \
             --timeout 300 \
             --concurrency 40 \
             --max-instances 5 \
-            --set-env-vars "GROQ_MODEL=llama-3.3-70b-versatile,DEBUG=False,LOG_LEVEL=INFO" \
-            --update-secrets "GROQ_API_KEY=GROQ_API_KEY:latest"
+            --set-env-vars "^@^GCS_BUCKET=dynamicai-496506-savant-datasets@GEMINI_MODELS=gemini-4-argon,gemini-3.8-flash@VERTEX_LOCATION=global@GOOGLE_CLOUD_PROJECT=dynamicai-496506@TRUSTED_PROXY_HOPS=1" \
+            --remove-secrets "GROQ_API_KEY"
 
       - name: Show service URL
         run: |

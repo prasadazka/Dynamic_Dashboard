@@ -1,16 +1,23 @@
 # Keep the build context small and never bake secrets into the image.
+# Patterns are relative to the context root: a bare ".env" matches only ./.env,
+# so the "**/" forms below keep backend/.env (and any other nested one) out too.
 
 # Secrets / credentials
 .env
 .env.*
 !.env.example
+**/.env
+**/.env.*
+!**/.env.example
 dynamicai-*.json
 *-service-account*.json
 gcp-*.json
 
 # Python
 __pycache__/
+**/__pycache__/
 *.py[cod]
+**/*.py[cod]
 *.so
 backend/venv/
 venv/
@@ -21,6 +28,10 @@ venv/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+**/node_modules/
+
+# A separate app that is not part of this image
+demo-retail/
 
 # Repo / OS / IDE
 .git/
@@ -31,8 +42,11 @@ frontend/.vite/
 .DS_Store
 Thumbs.db
 
-# Local-only data
+# Local-only data, tests and dev scripts
 backend/uploads/
+backend/local_data/
+backend/tests/
+backend/scripts/
 sample_data/
 
 # Docs that don't belong in the image

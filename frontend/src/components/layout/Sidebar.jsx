@@ -1,28 +1,32 @@
 import { useSelector } from 'react-redux'
 import { Link, useLocation } from 'react-router-dom'
-import { FiHome, FiUpload, FiBarChart2 } from 'react-icons/fi'
+import { FiHome, FiUpload } from 'react-icons/fi'
 import { getTheme, gradientCss } from '../../utils/domainTheme'
 
-const navItems = [
-  { Icon: FiHome,       label: 'Dashboard', path: '/dashboard' },
-  { Icon: FiUpload,     label: 'Upload',    path: '/' },
-  { Icon: FiBarChart2,  label: 'Analytics', path: '/analytics' },
-]
-
-const Sidebar = ({ isOpen }) => {
+// wide (md and up): a rail that expands in place. Narrow: an overlay drawer, inert while closed.
+const Sidebar = ({ isOpen, wide = true }) => {
   const location = useLocation()
-  const { domain } = useSelector((state) => state.data)
+  const { domain, datasetId } = useSelector((state) => state.ui)
   const theme = getTheme(domain)
   const ThemeIcon = theme.Icon
+  const hidden = !wide && !isOpen
+
+  const navItems = [
+    { Icon: FiUpload, label: 'Upload', path: '/' },
+    ...(datasetId ? [{ Icon: FiHome, label: 'Dashboard', path: `/d/${datasetId}` }] : []),
+  ]
 
   return (
     <aside
-      className={`bg-white shadow-lg z-20 transition-all duration-300 ease-in-out ${
-        isOpen ? 'w-64' : 'w-0 -ml-64 md:w-16 md:ml-0'
+      aria-hidden={hidden || undefined}
+      inert={hidden ? '' : undefined}
+      className={`bg-white shadow-lg transition-all duration-300 ease-in-out ${
+        wide
+          ? `relative z-20 flex-shrink-0 ${isOpen ? 'w-64' : 'w-16'}`
+          : `fixed inset-y-0 left-0 z-30 w-64 ${isOpen ? 'translate-x-0' : '-translate-x-full invisible'}`
       }`}
     >
       <div className="flex flex-col h-full">
-        {/* Brand */}
         <div className="flex items-center gap-3 h-16 px-4 border-b border-gray-100">
           <div
             className="flex-shrink-0 h-9 w-9 rounded-xl shadow-md flex items-center justify-center text-white"
@@ -36,13 +40,12 @@ const Sidebar = ({ isOpen }) => {
                 Savant AI
               </h1>
               <p className="text-[11px] text-gray-500 truncate">
-                {domain ? `${theme.label} Intelligence` : 'Adaptive Analytics'}
+                {domain ? `${domain} Intelligence` : 'Adaptive Analytics'}
               </p>
             </div>
           )}
         </div>
 
-        {/* Nav */}
         <nav className="flex-1 px-2 py-4 space-y-1">
           {navItems.map(({ Icon, label, path }) => {
             const active = location.pathname === path
@@ -51,16 +54,12 @@ const Sidebar = ({ isOpen }) => {
                 key={label}
                 to={path}
                 className={`relative flex items-center px-4 py-3 text-sm font-medium rounded-xl transition-all ${
-                  active
-                    ? 'text-white shadow-md'
-                    : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+                  active ? 'text-white shadow-md' : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
                 }`}
                 style={active ? { background: gradientCss(theme) } : undefined}
               >
-                <Icon className="w-5 h-5 flex-shrink-0" />
-                <span className={`ml-3 ${isOpen ? 'block' : 'hidden md:block md:ml-0 md:sr-only'}`}>
-                  {label}
-                </span>
+                <Icon className="w-5 h-5 flex-shrink-0" aria-hidden="true" />
+                <span className={`ml-3 ${isOpen ? 'block' : 'hidden md:block md:ml-0 md:sr-only'}`}>{label}</span>
               </Link>
             )
           })}
@@ -68,7 +67,7 @@ const Sidebar = ({ isOpen }) => {
 
         <div className="p-4 border-t border-gray-100">
           <div className={`text-xs text-gray-400 ${isOpen ? 'block' : 'hidden md:block'}`}>
-            <p>v1.0.0</p>
+            <p>v2.0.0</p>
           </div>
         </div>
       </div>

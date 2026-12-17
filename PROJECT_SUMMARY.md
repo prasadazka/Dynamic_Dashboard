@@ -46,6 +46,6 @@ I've created an Adaptive Data Intelligence Platform that automatically transform
 
 Follow the instructions in the README.md file to set up and run both frontend and backend components.
 
-For Groq API integration, refer to the docs/groq_setup.md file for setup instructions.
+For Gemini (Vertex AI) and deployment setup, see README.md and docs/gcp_deploy.md.
 
 The sample retail sales data is available in the desktop directory for testing the platform.

@@ -1,192 +1,195 @@
-import { useState } from 'react'
-import { useDispatch } from 'react-redux'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { uploadCsvFile, analyzeData } from '../../store/slices/dataSlice'
+import { FiUploadCloud, FiFile, FiX, FiAlertCircle, FiInfo } from 'react-icons/fi'
+import { uploadDataset } from '../../api/datasets'
+
+const ACCEPTED = ['.csv', '.xlsx', '.xlsm']
+const MAX_MB = 30
+// Shown in turn while the upload request runs (the server does everything in one request).
+const STAGES = ['Uploading files…', 'Reading sheets…', 'Profiling columns…', 'Finding links between sheets…', 'Building your dashboard…']
+
+const extension = (name) => name.slice(name.lastIndexOf('.')).toLowerCase()
 
 const FileUpload = () => {
-  const [file, setFile] = useState(null)
+  const [files, setFiles] = useState([])
   const [dragActive, setDragActive] = useState(false)
-  const [isLoading, setIsLoading] = useState(false)
+  const [stage, setStage] = useState(null)
   const [error, setError] = useState(null)
-  const dispatch = useDispatch()
+  const [notice, setNotice] = useState(null)
+  const inputRef = useRef(null)
   const navigate = useNavigate()
-  
+  const busy = stage !== null
+
+  useEffect(() => {
+    if (!busy) return undefined
+    const timer = setInterval(() => setStage((s) => Math.min(s + 1, STAGES.length - 1)), 2500)
+    return () => clearInterval(timer)
+  }, [busy])
+
+  const addFiles = (list) => {
+    const incoming = Array.from(list || [])
+    const oldExcel = incoming.filter((f) => extension(f.name) === '.xls')
+    const rejected = incoming.filter((f) => !ACCEPTED.includes(extension(f.name)) && extension(f.name) !== '.xls')
+    const accepted = incoming.filter((f) => ACCEPTED.includes(extension(f.name)))
+    const problems = []
+    if (oldExcel.length) {
+      problems.push(`${oldExcel.map((f) => f.name).join(', ')}: the old .xls format isn't supported. Open it in Excel and save it as .xlsx.`)
+    }
+    if (rejected.length) problems.push(`${rejected.map((f) => f.name).join(', ')}: only .csv, .xlsx and .xlsm files are supported.`)
+    setError(problems.length ? problems.join(' ') : null)
+    // Files are keyed by name (the server names tables after them): a repeated name is skipped, with a notice.
+    const names = new Set(files.map((f) => f.name))
+    const added = []
+    const duplicates = []
+    accepted.forEach((f) => {
+      if (names.has(f.name)) duplicates.push(f.name)
+      else {
+        names.add(f.name)
+        added.push(f)
+      }
+    })
+    setNotice(duplicates.length ? `Already added, skipped: ${[...new Set(duplicates)].join(', ')}. Rename a file to upload both.` : null)
+    setFiles((current) => [...current, ...added])
+  }
+
+  const openPicker = () => {
+    if (!busy) inputRef.current?.click()
+  }
+
   const handleDrag = (e) => {
     e.preventDefault()
     e.stopPropagation()
-    
-    if (e.type === 'dragenter' || e.type === 'dragover') {
-      setDragActive(true)
-    } else if (e.type === 'dragleave') {
-      setDragActive(false)
-    }
+    setDragActive(e.type === 'dragenter' || e.type === 'dragover')
   }
-  
+
   const handleDrop = (e) => {
-    e.preventDefault()
-    e.stopPropagation()
+    handleDrag(e)
     setDragActive(false)
-    
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      const uploadedFile = e.dataTransfer.files[0]
-      if (uploadedFile.type === 'text/csv') {
-        setFile(uploadedFile)
-        setError(null)
-      } else {
-        setError('Please upload a CSV file.')
-      }
-    }
+    addFiles(e.dataTransfer.files)
   }
-  
-  const handleFileChange = (e) => {
-    if (e.target.files && e.target.files[0]) {
-      const uploadedFile = e.target.files[0]
-      if (uploadedFile.type === 'text/csv') {
-        setFile(uploadedFile)
-        setError(null)
-      } else {
-        setError('Please upload a CSV file.')
-      }
-    }
-  }
-  
+
+  const totalMb = files.reduce((sum, f) => sum + f.size, 0) / (1024 * 1024)
+
   const handleSubmit = async () => {
-    if (!file) {
-      setError('Please select a file to upload.')
+    if (!files.length) return
+    if (totalMb > MAX_MB) {
+      setError(`The files add up to ${totalMb.toFixed(1)} MB. The limit is ${MAX_MB} MB per upload.`)
       return
     }
-    
-    setIsLoading(true)
     setError(null)
-    
+    setStage(0)
     try {
-      await dispatch(uploadCsvFile(file)).unwrap()
-      await dispatch(analyzeData()).unwrap()
-      
-      // Redirect to dashboard
-      navigate('/dashboard')
+      const dataset = await uploadDataset(files)
+      navigate(`/d/${dataset.id}`)
     } catch (err) {
-      console.error('Error processing file:', err)
-      setError(err.message || 'Failed to process file. Please try again.')
-    } finally {
-      setIsLoading(false)
+      setError(err.message)
+      setStage(null)
     }
   }
-  
+
   return (
     <div className="max-w-2xl mx-auto p-6">
-      <h2 className="text-2xl font-bold mb-6 text-center text-gray-800">Upload Your CSV Data</h2>
-      
+      <h2 className="text-2xl font-bold mb-6 text-center text-gray-800">Upload your data</h2>
+
       {error && (
-        <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 rounded-md">
-          <p className="flex items-center">
-            <svg className="w-5 h-5 mr-2" fill="currentColor" viewBox="0 0 20 20">
-              <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
-            </svg>
-            {error}
-          </p>
+        <div role="alert" className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 rounded-md flex items-start gap-2">
+          <FiAlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-sm">{error}</p>
         </div>
       )}
-      
-      <div 
-        className={`border-2 border-dashed rounded-lg p-10 text-center cursor-pointer transition-colors ${
-          dragActive 
-            ? 'border-primary-500 bg-primary-50' 
-            : 'border-gray-300 hover:border-primary-400'
-        } ${isLoading ? 'opacity-50 pointer-events-none' : ''}`}
+      {notice && (
+        <div role="status" className="mb-4 p-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-md flex items-start gap-2">
+          <FiInfo className="w-5 h-5 flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-sm">{notice}</p>
+        </div>
+      )}
+
+      <input
+        ref={inputRef}
+        type="file"
+        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        accept={ACCEPTED.join(',')}
+        multiple
+        onChange={(e) => {
+          addFiles(e.target.files)
+          e.target.value = ''
+        }}
+        disabled={busy}
+      />
+      <div
+        role="button"
+        tabIndex={busy ? -1 : 0}
+        aria-disabled={busy || undefined}
+        aria-label="Choose CSV or Excel files to upload, or drop them here"
+        aria-describedby="upload-hint"
+        className={`border-2 border-dashed rounded-lg p-10 text-center cursor-pointer transition-colors focus:outline-none focus-visible:ring-4 focus-visible:ring-primary-300 focus-visible:border-primary-600 ${
+          dragActive ? 'border-primary-500 bg-primary-50' : 'border-gray-300 hover:border-primary-400'
+        } ${busy ? 'opacity-50 pointer-events-none' : ''}`}
         onDragEnter={handleDrag}
         onDragOver={handleDrag}
         onDragLeave={handleDrag}
         onDrop={handleDrop}
-        onClick={() => document.getElementById('file-upload').click()}
+        onClick={openPicker}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            openPicker()
+          }
+        }}
       >
-        <input
-          id="file-upload"
-          type="file"
-          className="hidden"
-          accept=".csv"
-          onChange={handleFileChange}
-          disabled={isLoading}
-        />
-        
         <div className="flex flex-col items-center justify-center space-y-3">
-          <svg 
-            className="w-16 h-16 text-gray-400"
-            fill="none" 
-            stroke="currentColor" 
-            viewBox="0 0 24 24" 
-            xmlns="http://www.w3.org/2000/svg"
-          >
-            <path 
-              strokeLinecap="round" 
-              strokeLinejoin="round" 
-              strokeWidth={2} 
-              d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" 
-            />
-          </svg>
-          <p className="text-lg text-gray-600">
-            Drag and drop your CSV file here, or click to browse
-          </p>
-          <p className="text-sm text-gray-500">
-            Supported format: CSV
+          <FiUploadCloud className="w-14 h-14 text-gray-400" aria-hidden="true" />
+          <p className="text-lg text-gray-600">Drag and drop files here, or click to browse</p>
+          <p id="upload-hint" className="text-sm text-gray-500">
+            CSV or Excel. Several files or a workbook with several sheets are fine: related sheets are linked automatically.
           </p>
         </div>
       </div>
-      
-      {file && (
+
+      {files.length > 0 && (
         <div className="mt-6 bg-white p-4 rounded-lg shadow-md">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center">
-              <svg className="w-8 h-8 text-green-500 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-              <div>
-                <p className="font-medium text-gray-800">{file.name}</p>
-                <p className="text-sm text-gray-500">
-                  {(file.size / 1024).toFixed(2)} KB
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              className="text-red-500 hover:text-red-700 focus:outline-none"
-              onClick={() => setFile(null)}
-              disabled={isLoading}
-            >
-              <svg 
-                className="w-5 h-5" 
-                fill="none" 
-                stroke="currentColor" 
-                viewBox="0 0 24 24" 
-                xmlns="http://www.w3.org/2000/svg"
-              >
-                <path 
-                  strokeLinecap="round" 
-                  strokeLinejoin="round" 
-                  strokeWidth={2} 
-                  d="M6 18L18 6M6 6l12 12" 
-                />
-              </svg>
-            </button>
-          </div>
-          
+          <ul className="divide-y divide-gray-100">
+            {files.map((file) => (
+              <li key={file.name} className="flex items-center justify-between py-2">
+                <div className="flex items-center min-w-0">
+                  <FiFile className="w-5 h-5 text-primary-600 mr-3 flex-shrink-0" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="font-medium text-gray-800 truncate">{file.name}</p>
+                    <p className="text-xs text-gray-500">{(file.size / 1024).toFixed(1)} KB</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label={`Remove ${file.name}`}
+                  className="text-gray-400 hover:text-red-600 p-1"
+                  onClick={() => setFiles((current) => current.filter((f) => f !== file))}
+                  disabled={busy}
+                >
+                  <FiX className="w-5 h-5" aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+
           <button
             type="button"
-            className={`w-full mt-4 btn btn-primary py-3 flex items-center justify-center ${
-              isLoading ? 'opacity-75 cursor-not-allowed' : ''
-            }`}
+            className={`w-full mt-4 btn btn-primary py-3 flex items-center justify-center ${busy ? 'opacity-75 cursor-not-allowed' : ''}`}
             onClick={handleSubmit}
-            disabled={isLoading}
+            disabled={busy}
           >
-            {isLoading ? (
+            {busy ? (
               <>
-                <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-white" fill="none" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                 </svg>
-                Processing...
+                {STAGES[stage]}
               </>
-            ) : 'Analyze Data'}
+            ) : (
+              `Build dashboard from ${files.length} file${files.length > 1 ? 's' : ''}`
+            )}
           </button>
         </div>
       )}

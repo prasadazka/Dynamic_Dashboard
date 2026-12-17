@@ -1,88 +1,105 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-import pandas as pd
-import numpy as np
-from tempfile import NamedTemporaryFile
-import shutil
-import os
-import uuid
+"""Savant AI: FastAPI app serving the datasets API and the built React SPA."""
+from __future__ import annotations
+
 import logging
-from typing import Dict, Any, List, Optional
-import json
-import sys
+import os
+import threading
+from pathlib import Path
+from typing import Any, Optional
 
-# Add the parent directory to the path so imports work
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import duckdb
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 
-# Import configuration
-from backend.config import DEBUG, LOG_LEVEL
+from backend.api.datasets import router as datasets_router
+from backend.config import Settings
+from backend.datasets.db import QueryBusy, configure_query_slots
+from backend.datasets.llm import make_llm
+from backend.datasets.ratelimit import RateLimiter
+from backend.datasets.service import DatasetService
+from backend.datasets.store import DatasetStore, make_store
 
-# Initialize logging
-log_level = getattr(logging, LOG_LEVEL)
-logging.basicConfig(level=log_level)
-logger = logging.getLogger(__name__)
-
-# Initialize FastAPI app
-app = FastAPI(
-    title="Savant AI",
-    description="Upload a CSV and Savant AI infers the domain, builds a tailored dashboard, and answers questions about your data in plain English.",
-    version="1.0.0",
-    debug=DEBUG
-)
-
-# Setup CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # In production, replace with specific origins
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Create uploads directory if it doesn't exist
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-
-# Import API router
-from backend.api.routes import router
-
-# Include API routes
-app.include_router(router)
-
-@app.get("/healthz")
-async def healthz():
-    return {"status": "ok", "version": "1.0.0"}
+_MISSING: Any = object()
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend_dist"
+log = logging.getLogger(__name__)
 
 
-# Serve the built React/Vite SPA from the same Cloud Run service.
-#
-# This is a catch-all route registered LAST so the /api/* and /healthz routes
-# above take precedence. We avoid `app.mount("/", StaticFiles)` because
-# Starlette's root mount intercepts requests before FastAPI route resolution,
-# 404'ing /api/* and /healthz even though they're registered.
-_FRONTEND_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend_dist")
-if os.path.isdir(_FRONTEND_DIST):
-    _INDEX_HTML = os.path.join(_FRONTEND_DIST, "index.html")
+def _add_error_handlers(app: FastAPI) -> None:
+    """Failures below the API (busy, storage, database files) as clean JSON with a generic message."""
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    async def spa(full_path: str):
-        # Path-traversal guard: normalize and require the result stays inside dist.
-        candidate = os.path.normpath(os.path.join(_FRONTEND_DIST, full_path))
-        if (
-            full_path
-            and candidate.startswith(_FRONTEND_DIST)
-            and os.path.isfile(candidate)
-        ):
-            return FileResponse(candidate)
-        return FileResponse(_INDEX_HTML)
-else:
-    @app.get("/")
-    async def root():
-        return {"message": "API only — frontend bundle not present", "docs": "/docs"}
+    def busy(request: Request, exc: Exception):
+        return JSONResponse({"detail": "The server is busy right now. Please try again in a few seconds."}, status_code=503)
+
+    def database(request: Request, exc: Exception):
+        log.error("Database error on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse({"detail": "Something went wrong reading this dataset. Please try again."}, status_code=500)
+
+    app.add_exception_handler(QueryBusy, busy)
+    app.add_exception_handler(duckdb.Error, database)
+    try:
+        from google.api_core.exceptions import GoogleAPIError
+    except ImportError:  # pragma: no cover - google-cloud-storage is a production dependency
+        return
+
+    def storage(request: Request, exc: Exception):
+        log.error("Cloud Storage error on %s %s: %r", request.method, request.url.path, exc)
+        return JSONResponse({"detail": "Storage is unavailable right now. Please try again in a minute."}, status_code=503)
+
+    app.add_exception_handler(GoogleAPIError, storage)
+
+
+def create_app(settings: Optional[Settings] = None, *, llm: Any = _MISSING, store: Optional[DatasetStore] = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+    settings.check()
+    logging.basicConfig(level=getattr(logging, settings.log_level, logging.INFO))
+    if llm is _MISSING:
+        llm = make_llm(settings.gemini_models, settings.gcp_project, settings.vertex_location, settings.ai_enabled)
+    store = store or make_store(settings.gcs_bucket or None, settings.data_dir, settings.cache_dir, settings.cache_max_mb)
+
+    docs = {"docs_url": None, "redoc_url": None, "openapi_url": None} if settings.on_cloud_run else {}
+    app = FastAPI(
+        title="Savant AI", description="Upload spreadsheets; get a dashboard and a chatbot for your data.", version="2.0.0", **docs
+    )
+    if settings.cors_origins:  # the SPA is same-origin (and proxied by Vite in development): no CORS by default
+        app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+    app.state.settings = settings
+    app.state.datasets = DatasetService(store, llm, max_tables=settings.max_sheets, max_rows=settings.max_rows)
+    app.state.chat_limiter = RateLimiter(settings.chat_per_ip_limit, settings.chat_global_limit)
+    app.state.upload_limiter = RateLimiter(settings.upload_per_ip_limit, settings.upload_global_limit)
+    app.state.upload_slots = threading.BoundedSemaphore(settings.max_concurrent_uploads)
+    configure_query_slots(settings.max_concurrent_queries)  # process-wide, like DuckDB's memory
+    _add_error_handlers(app)
+    app.include_router(datasets_router)
+
+    @app.get("/healthz")
+    def healthz():
+        return {"status": "ok", "version": "2.0.0", "ai": llm is not None}
+
+    # The SPA catch-all is registered last so /api/* and /healthz win.
+    # (A root StaticFiles mount would intercept them.)
+    dist = FRONTEND_DIST.resolve()
+    if dist.is_dir():
+        index = dist / "index.html"
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa(full_path: str):
+            if full_path == "api" or full_path.startswith("api/"):
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
+            if full_path and not any(bad in full_path for bad in ("..", ":", "\\", "\0")):
+                try:
+                    candidate = (dist / full_path).resolve()
+                    if candidate.is_relative_to(dist) and candidate.is_file():
+                        return FileResponse(candidate)
+                except (OSError, ValueError):  # NUL bytes, names too long, ...
+                    pass
+            return FileResponse(index)
+
+    return app
 
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.environ.get("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level=LOG_LEVEL.lower())
+
+    # Production runs: uvicorn backend.main:create_app --factory --host 0.0.0.0 --port $PORT
+    uvicorn.run("backend.main:create_app", factory=True, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))

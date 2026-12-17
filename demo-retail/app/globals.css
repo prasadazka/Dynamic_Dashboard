@@ -1,0 +1,22 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    background: linear-gradient(180deg, #E8ECEE 0%, #DDE3E7 100%);
+    color: #0F1A15;
+    min-height: 100vh;
+  }
+
+  ::selection {
+    background: #047857;
+    color: #fff;
+  }
+}

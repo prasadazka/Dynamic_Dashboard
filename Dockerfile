@@ -23,8 +23,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/requirements-prod.txt ./backend/requirements-prod.txt
-RUN pip install -r backend/requirements-prod.txt
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install -r backend/requirements.txt
 
 COPY backend/ ./backend/
 COPY --from=frontend-build /app/dist ./frontend_dist/
@@ -34,4 +34,5 @@ ENV PORT=8080
 EXPOSE 8080
 
 # Run with one worker — Cloud Run scales horizontally, not by process count.
-CMD exec uvicorn backend.main:app --host 0.0.0.0 --port ${PORT}
+# create_app is a factory: settings, Gemini client and storage are built at startup.
+CMD exec uvicorn backend.main:create_app --factory --host 0.0.0.0 --port ${PORT}

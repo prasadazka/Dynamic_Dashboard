@@ -44,3 +44,9 @@ Thumbs.db
 
 # Derived sample bundle at repo root — the served copy lives in frontend/public/
 /sample_data.zip
+
+# Superpowers brainstorming mockups
+.superpowers/
+
+# Datasets stored locally in development (GCS_BUCKET empty)
+backend/local_data/

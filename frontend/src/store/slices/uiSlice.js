@@ -1,11 +1,14 @@
 import { createSlice } from '@reduxjs/toolkit'
 
+// Below the md breakpoint the sidebar is an overlay, so it starts closed there.
+const wideScreen = () => typeof window === 'undefined' || !window.matchMedia || window.matchMedia('(min-width: 768px)').matches
+
 const initialState = {
-  sidebarOpen: true,
-  currentTab: 'dashboard',
+  sidebarOpen: wideScreen(),
   chatOpen: false,
-  darkMode: false,
-  notifications: [],
+  // The last dataset opened: drives the theme, the "Ask Data" button and the sidebar "Dashboard" link.
+  datasetId: null,
+  domain: null,
 }
 
 const uiSlice = createSlice({
@@ -15,36 +18,22 @@ const uiSlice = createSlice({
     toggleSidebar: (state) => {
       state.sidebarOpen = !state.sidebarOpen
     },
-    setCurrentTab: (state, action) => {
-      state.currentTab = action.payload
+    setSidebarOpen: (state, action) => {
+      state.sidebarOpen = action.payload
     },
     toggleChat: (state) => {
       state.chatOpen = !state.chatOpen
     },
-    toggleDarkMode: (state) => {
-      state.darkMode = !state.darkMode
+    setChatOpen: (state, action) => {
+      state.chatOpen = action.payload
     },
-    addNotification: (state, action) => {
-      state.notifications.push({
-        id: Date.now(),
-        ...action.payload,
-      })
-    },
-    removeNotification: (state, action) => {
-      state.notifications = state.notifications.filter(
-        (notification) => notification.id !== action.payload
-      )
+    setDataset: (state, action) => {
+      state.datasetId = action.payload.id
+      state.domain = action.payload.domain
     },
   },
 })
 
-export const {
-  toggleSidebar,
-  setCurrentTab,
-  toggleChat,
-  toggleDarkMode,
-  addNotification,
-  removeNotification,
-} = uiSlice.actions
+export const { toggleSidebar, setSidebarOpen, toggleChat, setChatOpen, setDataset } = uiSlice.actions
 
 export default uiSlice.reducer

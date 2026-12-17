@@ -1,11 +1,6 @@
 import FileUpload from '../components/upload/FileUpload'
-import { useEffect } from 'react'
 
 const Upload = () => {
-  useEffect(() => {
-    console.log('Upload component mounted')
-  }, [])
-
   return (
     <div className="py-8">
       <div className="max-w-3xl mx-auto">
@@ -14,10 +9,10 @@ const Upload = () => {
             Savant AI
           </h1>
           <p className="text-lg text-gray-600 max-w-2xl mx-auto">
-            Upload a CSV and Savant AI infers the domain, builds a tailored dashboard, and answers questions about your data in plain English.
+            Upload spreadsheets and Savant AI links related sheets, builds a dashboard for your data, and answers questions about it in plain English.
           </p>
         </div>
-        
+
         <div className="bg-white rounded-lg shadow-lg p-6">
           <FileUpload />
         </div>
@@ -34,8 +29,7 @@ const Upload = () => {
             <p className="text-xs text-gray-600 mt-0.5 leading-relaxed">
               Download a bundle of nine ready-to-use sample CSVs covering Retail, Finance, Healthcare,
               HR, Education, Manufacturing, Logistics, Marketing, and an unmapped (Generic) dataset.
-              Unzip it, then upload any one file to see Savant AI infer the domain and build a tailored
-              dashboard.
+              Unzip it, then upload any file to see Savant AI build a dashboard for it.
             </p>
           </div>
           <a
@@ -52,7 +46,7 @@ const Upload = () => {
 
         <div className="mt-12">
           <h2 className="text-2xl font-bold mb-6 text-center">How It Works</h2>
-          
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="bg-white p-6 rounded-lg shadow-md transition-transform hover:scale-105">
               <div className="text-primary-600 mb-3 flex justify-center">
@@ -73,10 +67,10 @@ const Upload = () => {
               </div>
               <h3 className="text-xl font-semibold mb-2 text-center">Upload</h3>
               <p className="text-gray-600 text-center">
-                Upload your CSV file and our system will automatically analyze its structure and domain.
+                Upload CSV or Excel files. Sheets that share keys, like orders and customers, are linked automatically.
               </p>
             </div>
-            
+
             <div className="bg-white p-6 rounded-lg shadow-md transition-transform hover:scale-105">
               <div className="text-primary-600 mb-3 flex justify-center">
                 <svg
@@ -96,10 +90,10 @@ const Upload = () => {
               </div>
               <h3 className="text-xl font-semibold mb-2 text-center">Analyze</h3>
               <p className="text-gray-600 text-center">
-                The system identifies the domain and generates custom analytics specifically for your data.
+                Savant AI profiles every column and plans the KPIs and charts that fit your data.
               </p>
             </div>
-            
+
             <div className="bg-white p-6 rounded-lg shadow-md transition-transform hover:scale-105">
               <div className="text-primary-600 mb-3 flex justify-center">
                 <svg
@@ -119,7 +113,7 @@ const Upload = () => {
               </div>
               <h3 className="text-xl font-semibold mb-2 text-center">Visualize</h3>
               <p className="text-gray-600 text-center">
-                Explore your data through interactive visualizations and ask questions in natural language.
+                Filter the dashboard, share its link, and ask questions. Every answer is calculated from your data.
               </p>
             </div>
           </div>
