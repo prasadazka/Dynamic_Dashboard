@@ -95,7 +95,14 @@ const AnalyticsPage = () => {
       <FilterBar options={options} value={filterState} onChange={changeFilters} />
 
       {!analytics && viewError && <ViewError error={viewError} onRetry={view.retryView} />}
-      {!analytics && !viewError && <SectionsSkeleton />}
+      {!analytics && !viewError && (
+        <>
+          <SectionsSkeleton />
+          <p className="text-sm text-gray-500 text-center" aria-live="polite">
+            Analysing your data… the first time can take up to 20 seconds.
+          </p>
+        </>
+      )}
 
       {analytics && (
         <>

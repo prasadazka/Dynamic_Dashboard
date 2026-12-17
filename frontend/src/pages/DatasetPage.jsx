@@ -1,6 +1,7 @@
+import { useEffect } from 'react'
 import { useParams } from 'react-router-dom'
 import { useDispatch, useSelector } from 'react-redux'
-import { getDashboard } from '../api/datasets'
+import { getAnalytics, getDashboard } from '../api/datasets'
 import { setChatOpen } from '../store/slices/uiSlice'
 import { getTheme } from '../utils/domainTheme'
 import useDatasetView from '../hooks/useDatasetView'
@@ -34,6 +35,20 @@ const DatasetPage = () => {
   const chatOpen = useSelector((state) => state.ui.chatOpen)
   const view = useDatasetView(id, { fetchView: getDashboard, seedFromDashboard: true })
   const { dataset, options, shown, filters, filterState, changeFilters, viewError, refreshing } = view
+  const ready = Boolean(dataset && shown)
+
+  // Warm the Analytics tab: once the dashboard is on screen, ask for the unfiltered analytics in the
+  // background, so the server computes and saves them, AI wording included, while the user looks at
+  // the dashboard. The result is not used here; errors are ignored. `ready` turns true once per mount
+  // (dataset and shown are never cleared), so this runs once. Leaving the page aborts the request,
+  // but the server finishes and saves it anyway, and a request from the Analytics tab meanwhile waits
+  // for that work instead of repeating it.
+  useEffect(() => {
+    if (!ready) return undefined
+    const controller = new AbortController()
+    getAnalytics(id, [], { signal: controller.signal }).catch(() => {})
+    return () => controller.abort()
+  }, [ready, id])
 
   if (view.loadError) return <LoadErrorPage error={view.loadError} onRetry={view.retryLoad} />
   if (!dataset || !shown) return <Skeleton />
