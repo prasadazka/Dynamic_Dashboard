@@ -129,7 +129,7 @@ def test_describe(retail):
         group_by=[{"column": "customers.region"}, {"column": "orders.order_date", "grain": "month"}],
         filters=[{"column": "orders.status", "op": "=", "value": ["paid"]}],
     )
-    assert describe_query(query, retail.profile) == "Total totalAmount, by region and month of orderDate, where status = paid"
+    assert describe_query(query, retail.profile) == "Total amount, by region and month of order date, where status = paid"
 
 
 def test_timeout(retail):
@@ -326,3 +326,24 @@ def test_queries_wait_for_a_slot_and_give_up_as_busy(retail, monkeypatch):
             assert run_query(con, "SELECT 3")[1] == [[3]]  # a failing query gave its slot back
     finally:
         db.configure_query_slots(db.DEFAULT_QUERY_SLOTS)
+
+
+def test_describe_uses_human_labels(retail, load):
+    from backend.datasets.query import human_label
+
+    assert [human_label(x) for x in ("totalAmount", "Order Date", "unit_price", "GPA", "customerId", "avg_CTR_pct")] == [
+        "total amount", "order date", "unit price", "GPA", "customer ID", "avg CTR pct"]
+    describe = lambda **kw: describe_query(q(base="orders", **kw), retail.profile)  # noqa: E731
+    ratio = {"agg": "ratio", "numerator": {"agg": "sum", "column": "orders.total_amount"}, "denominator": {"agg": "sum", "column": "orders.quantity"}, "as": "r"}
+    assert describe(measures=[ratio]) == "Total amount ÷ total quantity"
+    assert describe(measures=[{"agg": "avg", "column": "orders.unit_price", "as": "p"}, {"agg": "count_distinct", "column": "orders.customer_id", "as": "c"}]) == (
+        "Average unit price and number of distinct customer ID")
+    # Several tables: a row count says which table; a linked column is qualified only when its label is ambiguous.
+    assert describe(measures=[{"agg": "count", "as": "n"}], group_by=[{"column": "customers.segment"}]) == "Number of rows in orders, by segment"
+    assert describe(measures=[{"agg": "count", "as": "n"}], group_by=[{"column": "customers.customer_id"}]) == "Number of rows in orders, by customer ID (customers)"
+    # One table: no table names at all.
+    sales = load("retail_sales_data.csv").profile
+    t = sales.tables[0].name
+    text = describe_query(q(base=t, measures=[{"agg": "count", "as": "n"}], group_by=[{"column": f"{t}.date", "grain": "month"}]), sales)
+    assert text == "Number of rows, by month of date"
+    assert t not in describe_query(q(base=t, measures=[{"agg": "sum", "column": f"{t}.total_amount", "as": "x"}]), sales)

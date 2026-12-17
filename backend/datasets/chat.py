@@ -164,20 +164,29 @@ def _for_model(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_sql(
-    con, sql: str, allowed: set[str], results: list[dict], sqls: list[str], timeout_s: float = QUERY_TIMEOUT_S
+    db_path: Path, sql: str, allowed: set[str], results: list[dict], sqls: list[str], timeout_s: float = QUERY_TIMEOUT_S
 ) -> dict[str, Any]:
     try:
         sql = check_sql(sql, allowed)
-        columns, rows, more = run_query(con, sql, timeout_s=timeout_s, max_rows=RESULT_ROWS)
-    except (UnsafeSQL, QueryTimeout) as e:
+    except UnsafeSQL as e:
         return {"error": str(e)}
-    except duckdb.Error as e:
-        return {"error": str(e).splitlines()[0][:500]}
-    except QueryBusy:
-        raise  # the server is busy: the API answers 503, retrying would only wait again
     except Exception as e:  # never fail the whole question over one query: let the model try again
         log.exception("run_sql failed unexpectedly for: %s", sql[:500])
         return {"error": f"The query could not be run ({type(e).__name__}). Try a different, simpler query."}
+    # A connection per query, closed before the model's next turn: an open read-only connection
+    # keeps DuckDB's buffer cache (up to READONLY_MEMORY_LIMIT) while the model is thinking.
+    with open_readonly(db_path) as con:
+        try:
+            columns, rows, more = run_query(con, sql, timeout_s=timeout_s, max_rows=RESULT_ROWS)
+        except QueryTimeout as e:
+            return {"error": str(e)}
+        except duckdb.Error as e:
+            return {"error": str(e).splitlines()[0][:500]}
+        except QueryBusy:
+            raise  # the server is busy: the API answers 503, retrying would only wait again
+        except Exception as e:  # never fail the whole question over one query: let the model try again
+            log.exception("run_sql failed unexpectedly for: %s", sql[:500])
+            return {"error": f"The query could not be run ({type(e).__name__}). Try a different, simpler query."}
     unique = _dedupe(columns)
     results.append({"columns": unique, "rows": rows, "more_rows": more})
     sqls.append(sql)
@@ -324,26 +333,25 @@ def answer_question(
     results: list[dict] = []
     sqls: list[str] = []
     queries = 0
-    with open_readonly(db_path) as con:
-        for step in range(max_steps + 1):
-            last = step == max_steps or _now() - start >= CHAT_DEADLINE_S
-            turn = llm.chat_step(system, messages, [FINAL_ANSWER] if last else [RUN_SQL, FINAL_ANSWER])
-            messages.append({"role": "model", "turn": turn})
-            responses: list[tuple[str, dict]] = []
-            for call in turn.calls:
-                if call.name == "final_answer":
-                    return _final(call.args, results, sqls)
-                if call.name == "run_sql" and not last:
-                    if queries >= MAX_QUERIES:
-                        response = {"error": BUDGET_ERROR}
-                    else:
-                        queries += 1
-                        timeout_s = max(1.0, min(QUERY_TIMEOUT_S, CHAT_DEADLINE_S - (_now() - start)))
-                        response = _run_sql(con, str(call.args.get("sql", "")), allowed, results, sqls, timeout_s)
-                    responses.append(("run_sql", response))
+    for step in range(max_steps + 1):
+        last = step == max_steps or _now() - start >= CHAT_DEADLINE_S
+        turn = llm.chat_step(system, messages, [FINAL_ANSWER] if last else [RUN_SQL, FINAL_ANSWER])
+        messages.append({"role": "model", "turn": turn})
+        responses: list[tuple[str, dict]] = []
+        for call in turn.calls:
+            if call.name == "final_answer":
+                return _final(call.args, results, sqls)
+            if call.name == "run_sql" and not last:
+                if queries >= MAX_QUERIES:
+                    response = {"error": BUDGET_ERROR}
                 else:
-                    responses.append((call.name, {"error": f"Tool '{call.name}' is not available now."}))
-            messages.append({"role": "tool", "responses": responses})
-            if last:
-                break
+                    queries += 1
+                    timeout_s = max(1.0, min(QUERY_TIMEOUT_S, CHAT_DEADLINE_S - (_now() - start)))
+                    response = _run_sql(db_path, str(call.args.get("sql", "")), allowed, results, sqls, timeout_s)
+                responses.append(("run_sql", response))
+            else:
+                responses.append((call.name, {"error": f"Tool '{call.name}' is not available now."}))
+        messages.append({"role": "tool", "responses": responses})
+        if last:
+            break
     return ChatResult(answer="I couldn't finish that analysis. Try a simpler or more specific question.", sql=sqls)

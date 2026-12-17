@@ -110,7 +110,7 @@ def test_fallback_choices(retail, load):
     plan = fallback_plan(retail.profile)
     assert plan.kpis[1].label == "Total Amount"  # money column first, no "Total Total"
     titles = " | ".join(c.title for c in plan.charts)
-    assert "by Region" in titles and "by Segment" in titles  # dimensions from the linked customers sheet
+    assert "by Region" in titles and "by Category" in titles  # dimensions from the linked customers and products sheets
     hr = fallback_plan(load("hr_employee_data.csv").profile)
     labels = [k.label for k in hr.kpis]
     assert "Average Tenure" in labels and "Total Salary" in labels
@@ -775,3 +775,113 @@ def test_dashboard_charts_flag_rows_that_were_cut(big):
     assert len(stacked_m["rows"]) == 36 and stacked_m["truncated"] is True
     assert not stacked_y.get("truncated")
     assert monthly["x_grain"] == "month"
+
+
+# ---------- tables may mix units; each column keeps its own format ----------
+def test_mixed_unit_table_survives_with_a_format_per_column(tmp_path):
+    data, df = _bool_rates(tmp_path)
+    amt = {"agg": "sum", "column": "visits.amount", "as": "revenue"}
+    n = {"agg": "count", "as": "visits"}
+    conv = {"agg": "avg", "column": "visits.converted", "as": "conversion"}
+    sat = {"agg": "avg", "column": "visits.satisfaction_pct", "as": "satisfaction"}
+    by = [{"column": "visits.region"}]
+    raw = _plan(charts=[
+        {"title": "Regions", "type": "table", "query": {"base": "visits", "measures": [amt, n, conv, sat], "group_by": by, "sort": {"by": "revenue"}}},
+        {"title": "Regions, percent", "type": "table", "format": "percent", "query": {"base": "visits", "measures": [n, conv], "group_by": by}},
+        {"title": "Mixed bar", "type": "bar", "query": {"base": "visits", "measures": [amt, n], "group_by": by}},
+    ])
+    plan, dropped = validate_plan(raw, data.profile)
+    assert [c.title for c in plan.charts] == ["Regions", "Regions, percent"]
+    assert len(dropped) == 1 and "Mixed bar" in dropped[0] and "share one format" in dropped[0]
+    with data.connect() as con:
+        table, percent_table = execute_dashboard(con, data.profile, plan)["charts"]
+    assert table["formats"] == {"revenue": "currency", "visits": "number", "conversion": "percent", "satisfaction": "percent"}
+    assert table["format"] == "currency"  # kept for compatibility: the first measure's
+    rows = {r["region"]: r for r in table["rows"]}
+    g = df.assign(c=df["converted"].eq("yes")).groupby("region")
+    for region, r in rows.items():
+        assert r["revenue"] == pytest.approx(g["amount"].sum()[region])
+        assert r["visits"] == g.size()[region]
+        assert r["conversion"] == pytest.approx(g["c"].mean()[region] * 100)  # share of yeses, scaled
+        assert r["satisfaction"] == pytest.approx(g["satisfactionPct"].mean()[region])  # already 0-100
+    # An explicit percent applies only to the columns that can be shown as a percent.
+    assert percent_table["formats"] == {"visits": "number", "conversion": "percent"}
+    assert all(r["visits"] == 50 for r in percent_table["rows"])
+
+
+def test_single_unit_tables_keep_one_format_and_mixed_tables_get_their_money_code(tmp_path):
+    data = _money(tmp_path, ["€10.50", "€7", "€1,200"])
+    t = data.profile.tables[0].name
+    amt = {"agg": "sum", "column": f"{t}.amount", "as": "revenue"}
+    units = {"agg": "sum", "column": f"{t}.units", "as": "units"}
+    by = [{"column": f"{t}.sale_date", "grain": "month"}]
+    raw = _plan(charts=[
+        {"title": "Revenue and units", "type": "table", "query": {"base": t, "measures": [amt, units], "group_by": by}},
+        {"title": "Units only", "type": "table", "query": {"base": t, "measures": [units, {**units, "agg": "avg", "as": "avg_units"}], "group_by": by}},
+    ])
+    mixed, single = _run(data, raw)["charts"]
+    assert mixed["formats"] == {"revenue": "currency", "units": "number"}
+    assert mixed["currency"] == "EUR"
+    assert single["formats"] == {"units": "number", "avg_units": "number"} and "currency" not in single
+
+
+def test_planner_prompt_says_tables_may_mix_units():
+    assert "table may mix units" in PLAN_SYSTEM
+    assert "never mix money, counts and percents in one chart" in PLAN_SYSTEM
+
+
+# ---------- fallback dimensions: well-sized first, empty and free-text ones last ----------
+def _synthetic(*dims) -> "DatasetProfile":
+    """One 200-row table with two measures, a date and the given dimension columns
+    (name, distinct, null_pct[, samples])."""
+    from backend.datasets.models import ColumnProfile, DatasetProfile, TableProfile
+
+    cols = [
+        ColumnProfile(name="sale_date", label="saleDate", dtype="date", role="date", distinct=200, min="2024-01-01", max="2024-12-31"),
+        ColumnProfile(name="amount", label="amount", dtype="number", role="measure", hint="currency", distinct=150, min=1, max=99),
+        ColumnProfile(name="quantity", label="quantity", dtype="integer", role="measure", distinct=9, min=1, max=9),
+    ]
+    for name, distinct, null_pct, *samples in dims:
+        cols.append(ColumnProfile(name=name, label=name, dtype="text", role="dimension", distinct=distinct, null_pct=null_pct, samples=samples[0] if samples else [f"{name} {i}" for i in range(3)]))
+    return DatasetProfile(tables=[TableProfile(name="sales", label="sales", source="sales.csv", rows=200, columns=cols)])
+
+
+def _dims_of(plan) -> list[str]:
+    return [c.query.group_by[0].column.split(".")[1] for c in plan.charts if c.type in ("bar", "pie")]
+
+
+def test_fallback_prefers_well_sized_dimensions():
+    profile = _synthetic(
+        ("flag", 2, 0.0),
+        ("status", 3, 0.0),
+        ("region", 6, 0.0),
+        ("city", 25, 0.0),
+        ("segment", 47, 0.0),
+        ("category", 9, 0.0),
+    )
+    plan = fallback_plan(profile)
+    # 3-12 values first (closest to a handful first), then 2 and 13-30, then the rest.
+    assert _dims_of(plan) == ["region", "category", "status"]
+    assert plan.filters == ["sales.region", "sales.category", "sales.status", "sales.sale_date"]
+
+
+def test_fallback_pushes_down_mostly_empty_and_free_text_dimensions():
+    profile = _synthetic(
+        ("notes", 5, 0.0),
+        ("channel", 7, 80.0),  # mostly blank
+        ("reply", 6, 0.0, ["Customer asked for a refund after the delay", "Called twice about the invoice", "Happy"]),  # reads like sentences
+        ("tier", 2, 0.0),
+        ("city", 18, 0.0),
+    )
+    plan = fallback_plan(profile)
+    assert _dims_of(plan) == ["city", "tier", "channel"]
+    assert plan.filters == ["sales.city", "sales.tier", "sales.sale_date"]  # no empty or free-text filters
+
+
+def test_fallback_uses_a_long_filter_list_only_when_nothing_better_exists():
+    profile = _synthetic(("channel", 23, 0.0), ("audience", 36, 0.0), ("target_segment", 47, 0.0))
+    plan = fallback_plan(profile)
+    assert _dims_of(plan) == ["channel", "audience", "target_segment"]
+    assert plan.filters == ["sales.channel", "sales.sale_date"]  # 36 and 47 options: not as filters
+    only_long = fallback_plan(_synthetic(("audience", 36, 0.0), ("target_segment", 47, 0.0)))
+    assert only_long.filters == ["sales.audience", "sales.sale_date"]  # nothing better: the best one

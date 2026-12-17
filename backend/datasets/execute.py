@@ -9,7 +9,7 @@ import pandas as pd
 
 from .db import QueryTimeout, quote, run_query
 from .models import DatasetProfile
-from .plan import CHART_LIMITS, MAX_LINE_PERIODS, ChartSpec, DashboardPlan, KpiSpec, _pretty, infer_format
+from .plan import CHART_LIMITS, MAX_LINE_PERIODS, ChartSpec, DashboardPlan, KpiSpec, _pretty, infer_format, measure_formats
 from .query import Compiled, Filter, GroupBy, Measure, Query, QueryError, Sort, compile_query, describe_query, resolve_column
 
 log = logging.getLogger(__name__)
@@ -22,13 +22,19 @@ MAX_BAR_PERIODS = 36  # date x of a stacked bar (most recent)
 _STEP = {"day": pd.DateOffset(days=1), "week": pd.DateOffset(weeks=1), "month": pd.DateOffset(months=1), "quarter": pd.DateOffset(months=3), "year": pd.DateOffset(years=1)}
 
 
-def currency_of(q: Query, profile: DatasetProfile, fmt: str) -> Optional[str]:
+def currency_of(q: Query, profile: DatasetProfile, fmt: str, formats: Optional[list[str]] = None) -> Optional[str]:
     """ISO code of the money a currency-format result is in: every measure a sum/avg/min/max of a
-    currency column whose values used the same symbol. None for counts, ratios and unknown codes."""
-    if fmt != "currency":
+    currency column whose values used the same symbol. None for counts, ratios and unknown codes.
+    With formats (one per measure, a table mixing units), only its currency columns count."""
+    measures = q.measures
+    if formats is not None:
+        measures = [m for m, f in zip(q.measures, formats) if f == "currency"]
+    elif fmt != "currency":
+        return None
+    if not measures:
         return None
     codes = set()
-    for m in q.measures:
+    for m in measures:
         if m.agg not in _MONEY or not m.column:
             return None
         try:
@@ -41,8 +47,8 @@ def currency_of(q: Query, profile: DatasetProfile, fmt: str) -> Optional[str]:
     return codes.pop() if len(codes) == 1 else None
 
 
-def _with_currency(out: dict[str, Any], q: Query, profile: DatasetProfile) -> None:
-    code = currency_of(q, profile, out["format"])
+def _with_currency(out: dict[str, Any], q: Query, profile: DatasetProfile, formats: Optional[list[str]] = None) -> None:
+    code = currency_of(q, profile, out["format"], formats)
     if code:
         out["currency"] = code
 
@@ -264,12 +270,17 @@ def _chart(con, profile: DatasetProfile, c: ChartSpec, filters: list[Filter]) ->
         "skipped_filters": [],
     }
     q = c.query
-    _with_currency(out, q, profile)
+    # One format per measure: the chart's own, except in a table that mixes units (revenue and units).
+    try:
+        formats = measure_formats(c.format, q, profile, c.type)
+    except QueryError:
+        formats = [out["format"]] * len(q.measures)
+    _with_currency(out, q, profile, formats if c.type == "table" else None)
     dated = bool(q.group_by and q.group_by[0].grain)
     if dated:
         out["x_grain"] = q.group_by[0].grain  # as validated: after any coarsening
     try:
-        factors = [_scale(m, q.base, out["format"], profile) for m in q.measures]
+        factors = [_scale(m, q.base, f, profile) for m, f in zip(q.measures, formats)]
         additive = q.measures[0].agg in _ADDITIVE
         if c.type == "stacked_bar" or (c.type == "line" and len(q.group_by) == 2):
             body, compiled = _unlimited(q.model_copy(update={"sort": None}), profile, filters)
@@ -306,7 +317,7 @@ def _chart(con, profile: DatasetProfile, c: ChartSpec, filters: list[Filter]) ->
                     r[name] = _scaled(r[name], factor)
             groups, measures = compiled.groups, compiled.measures
             if c.type == "table":
-                out.update(columns=cols, series=measures, rows=records)
+                out.update(columns=cols, series=measures, rows=records, formats=dict(zip(measures, formats)))
             else:
                 for r in records:
                     r[groups[0]] = _label(r[groups[0]])

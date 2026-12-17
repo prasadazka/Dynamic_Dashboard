@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import unicodedata
 from typing import Any, Literal, Optional
@@ -10,7 +11,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ValidationError
 
 from .models import ColumnProfile, DatasetProfile, TableProfile
-from .query import GroupBy, Measure, Query, QueryError, Sort, compile_query, resolve_column
+from .query import GroupBy, Measure, Query, QueryError, Sort, compile_query, label_words, resolve_column
 
 log = logging.getLogger(__name__)
 
@@ -151,7 +152,7 @@ Rules:
 - A query may use columns from another table only if that table is reachable from the query's base table by following the listed links in the from -> to direction.
 - KPI queries: exactly one measure and no group_by. Add "trend" (a date column of the base table, with a grain) only when the base table has a date column.
 - Charts: "line" needs a date column with a grain as its first group_by; "bar" and "pie" take one group_by; "stacked_bar" takes two group_by and one measure; "table" is for top-N lists (set sort and limit). A pie needs sum or count.
-- Measures shown together share one unit: never mix money, counts and percents in one chart.
+- A chart's measures share one unit (it has one y-axis): never mix money, counts and percents in one chart. A table may mix units (e.g. revenue and units sold): each column is shown in its own format, so leave "format" out of a mixed table.
 - Format "percent" only for ratios, avg/min/max of percent columns, or avg of a yes/no column (the share of yeses).
 - Use sum/avg only on numeric measure columns. Use count or count_distinct for ids.
 - sum/avg only columns of the query's base table. A linked table's value repeats once per base row, so to total e.g. departments.budget use that table as the base.
@@ -248,12 +249,30 @@ def infer_format(q: Query, profile: DatasetProfile) -> str:
     return {"currency": "currency", "percent": "percent"}.get(col.hint or "", "number")
 
 
-def _check_format(fmt: Optional[str], q: Query, profile: DatasetProfile, what: str) -> None:
-    """Validate against the format the item will be shown in (explicit, or inferred from measures[0])."""
+def _units(q: Query, profile: DatasetProfile) -> set[str]:
+    return {f for f in (_measure_format(m, q, profile) for m in q.measures) if f}
+
+
+def measure_formats(fmt: Optional[str], q: Query, profile: DatasetProfile, chart_type: Optional[str] = None) -> list[str]:
+    """The format each measure is shown in. One format for all of them (explicit, else inferred from
+    measures[0]), except in a table whose measures mix units (revenue and units sold): there each
+    column has its own, and an explicit format applies only to the columns without a unit of their
+    own (ratios)."""
+    shown = fmt or infer_format(q, profile)
+    if chart_type != "table" or len(_units(q, profile)) <= 1:
+        return [shown] * len(q.measures)
+    return [_measure_format(m, q, profile) or fmt or "number" for m in q.measures]
+
+
+def _check_format(fmt: Optional[str], q: Query, profile: DatasetProfile, what: str, chart_type: Optional[str] = None) -> None:
+    """Validate against the format the item will be shown in (explicit, or inferred from measures[0]).
+    A table may mix units: each of its columns is shown in its own format (measure_formats)."""
+    units = _units(q, profile)
+    if chart_type == "table" and len(units) > 1:
+        return
     shown = fmt or infer_format(q, profile)
     if shown == "percent" and not all(_is_percent(m, q, profile) for m in q.measures):
         raise QueryError(f"A percent {what} can only show rates, percent columns or shares of yes/no columns.")
-    units = {f for f in (_measure_format(m, q, profile) for m in q.measures) if f}
     if len(units) > 1:
         raise QueryError(f"A {what}'s measures must share one format; these mix {' and '.join(sorted(units))}.")
 
@@ -320,7 +339,7 @@ def _check_chart(c: ChartSpec, profile: DatasetProfile) -> None:
     elif c.type == "table" and n > 3:
         raise QueryError("A table takes at most three group_by.")
     _check_measures(q, profile)
-    _check_format(c.format, q, profile, "chart")
+    _check_format(c.format, q, profile, "chart", c.type)
     cap = CHART_LIMITS[c.type]
     q.limit = max(1, min(q.limit or cap, cap)) if cap else None
     compile_query(q, profile)
@@ -415,10 +434,9 @@ _AVERAGE_TOKENS = {"price", "age", "tenure", "avg", "average", "per", "duration"
 
 
 def _pretty(label: str) -> str:
-    """'unitsProduced' -> 'Units Produced', 'hr_employee_data' -> 'Hr Employee Data'."""
-    from .profile import tokens
-
-    return " ".join(tokens(label)).title() or label
+    """'unitsProduced' -> 'Units Produced', 'hr_employee_data' -> 'Hr Employee Data', 'customerId' -> 'Customer ID'.
+    The same words as the notes' human_label, in title case."""
+    return " ".join(w if w.isupper() else w[:1].upper() + w[1:] for w in label_words(label)) or label
 
 
 _HEADLINE_TOKENS = {"total", "revenue", "sales", "amount", "value", "spend", "profit", "income", "salary", "cost"}
@@ -468,6 +486,36 @@ def _reachable(profile: DatasetProfile, base: str) -> list[TableProfile]:
     return [profile.table(n) for n in order]
 
 
+_FREE_TEXT_TOKENS = {"note", "notes", "comment", "comments", "description", "desc", "remark", "remarks", "memo", "message", "feedback", "details"}
+
+
+def _free_text(c: ColumnProfile) -> bool:
+    """Reads like free text (notes, comments): by name, or sample values that are sentences."""
+    from .profile import tokens
+
+    if set(tokens(c.label)) & _FREE_TEXT_TOKENS:
+        return True
+    samples = [s for s in c.samples if isinstance(s, str) and s.strip()]
+    if not samples:
+        return False
+    return sum(len(s.split()) for s in samples) / len(samples) >= 4 or sum(map(len, samples)) / len(samples) > 30
+
+
+def _well_sized(c: ColumnProfile) -> int:
+    """0: 3-12 values (the best breakdowns and filters), 1: 2 or 13-30, 2: more."""
+    return 0 if 3 <= c.distinct <= 12 else 1 if c.distinct == 2 or 13 <= c.distinct <= 30 else 2
+
+
+def _poor_dimension(c: ColumnProfile) -> bool:
+    return c.null_pct > 50 or _free_text(c)
+
+
+def _dimension_rank(c: ColumnProfile, table_index: int) -> tuple:
+    """Sort key for fallback dimensions: usable ones first, then well-sized ones, then the
+    nearest to ~7 values, then the base table's before linked tables'."""
+    return (_poor_dimension(c), _well_sized(c), abs(math.log(c.distinct / 7)), table_index)
+
+
 def fallback_plan(profile: DatasetProfile) -> DashboardPlan:
     t = main_table(profile)
     tables = _reachable(profile, t.name)
@@ -477,11 +525,11 @@ def fallback_plan(profile: DatasetProfile) -> DashboardPlan:
         (c for c in t.columns if c.role == "measure"),
         key=lambda c: (_averaged(c), c.hint != "currency", not _headline(c)),
     )
-    dims = [
-        (ref(c, table), c)
-        for table in tables
-        for c in sorted((c for c in table.columns if c.role == "dimension" and 2 <= c.distinct <= 50), key=lambda c: c.distinct)
-    ]
+    ranked = sorted(
+        ((i, table, c) for i, table in enumerate(tables) for c in table.columns if c.role == "dimension" and 2 <= c.distinct <= 50),
+        key=lambda item: _dimension_rank(item[2], item[0]),
+    )
+    dims = [(ref(c, table), c) for _, table, c in ranked]
     dates = [c for c in t.columns if c.role == "date"]
     ids = [c for c in t.columns if c.role == "id" and c.distinct != t.rows]  # one id per row = the record count
 
@@ -525,7 +573,9 @@ def fallback_plan(profile: DatasetProfile) -> DashboardPlan:
     if label_col is not None:
         charts.append(ChartSpec(title=f"Top {_pretty(label_col.label)} by {word(m0).lower()}", type="table", query=Query(base=t.name, measures=[measure(m0)], group_by=[GroupBy(column=ref(label_col))], sort=Sort(by=m0_name), limit=10), format=_format_for(m0)))
 
-    filters = [r for r, _ in dims[:3]] + ([ref(dates[0])] if dates else [])
+    # Filters: well-sized dimensions; a long dropdown (31-50 values) only when there is nothing better.
+    good = [r for r, c in dims if _well_sized(c) < 2 and not _poor_dimension(c)]
+    filters = (good[:3] or [r for r, _ in dims[:1]]) + ([ref(dates[0])] if dates else [])
     plan = DashboardPlan(
         title=f"{_pretty(t.label)} overview",
         domain="General",

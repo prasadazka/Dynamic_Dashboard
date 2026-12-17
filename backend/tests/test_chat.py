@@ -444,3 +444,53 @@ def test_line_chart_with_date_x_runs_oldest_first(retail):
     chart = answer_question("q", profile=retail.profile, db_path=retail.db_path, llm=llm).chart
     months = [r["m"] for r in chart["rows"]]
     assert months == sorted(months) and len(months) >= 12
+
+
+def test_no_connection_is_held_while_the_model_thinks(retail, monkeypatch):
+    """A read-only connection keeps DuckDB's buffer cache: open one per query, never across chat_step."""
+    from contextlib import contextmanager
+
+    from backend.datasets import chat
+
+    state = {"open": 0, "opened": 0}
+    real = chat.open_readonly
+
+    @contextmanager
+    def counting(path):
+        with real(path) as con:
+            state["open"] += 1
+            state["opened"] += 1
+            try:
+                yield con
+            finally:
+                state["open"] -= 1
+
+    class Watching(FakeLLM):
+        def chat_step(self, system, messages, tools):
+            assert state["open"] == 0, "a DuckDB connection is open during an LLM call"
+            return super().chat_step(system, messages, tools)
+
+    monkeypatch.setattr(chat, "open_readonly", counting)
+    llm = Watching(turns=[
+        turn(("run_sql", {"sql": "SELECT count(*) AS n FROM orders"}), ("run_sql", {"sql": "SELECT 1 AS one"})),
+        turn(("run_sql", {"sql": "DROP TABLE orders"})),  # refused before any connection is opened
+        turn(("run_sql", {"sql": "SELECT max(total_amount) AS m FROM orders"})),
+        _final(table={"result_index": 0}),
+    ])
+    result = answer_question("q", profile=retail.profile, db_path=retail.db_path, llm=llm)
+    assert len(llm.chat_calls) == 4
+    assert state == {"open": 0, "opened": 3}
+    assert result.table["rows"] == [[300]] and len(result.sql) == 3
+
+
+def test_busy_query_slots_still_raise_with_a_connection_per_query(retail, monkeypatch):
+    from backend.datasets import chat
+    from backend.datasets.db import QueryBusy
+
+    def busy(*a, **k):
+        raise QueryBusy("all query slots are taken")
+
+    monkeypatch.setattr(chat, "run_query", busy)
+    llm = FakeLLM(turns=[turn(("run_sql", {"sql": "SELECT 1"})), _final()])
+    with pytest.raises(QueryBusy):
+        answer_question("q", profile=retail.profile, db_path=retail.db_path, llm=llm)

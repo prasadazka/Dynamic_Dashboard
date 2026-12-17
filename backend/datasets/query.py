@@ -343,30 +343,73 @@ _AGG_WORDS = {
 }
 
 
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def label_words(label: str) -> list[str]:
+    """Words of a header: 'totalAmount' -> ['total', 'amount'], 'avg_CTR_pct' -> ['avg', 'CTR', 'pct'].
+    Acronyms keep their capitals ('ID' too); other words are lower case."""
+    words = [w for w in re.split(r"[\s_]+", _CAMEL.sub(" ", str(label))) if w]
+    return ["ID" if w.lower() == "id" else w if len(w) > 1 and w.isupper() else w.lower() for w in words]
+
+
+def human_label(label: str) -> str:
+    """A header as words for a sentence: 'totalAmount' -> 'total amount', 'Order Date' -> 'order date'."""
+    return " ".join(label_words(label)) or str(label)
+
+
+def _sentence_start(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _mid_sentence(text: str) -> str:
+    """'Total amount' -> 'total amount'; an acronym ('GPA ...') stays as it is."""
+    first = text.split(" ", 1)[0]
+    return text if len(first) > 1 and first.isupper() else text[:1].lower() + text[1:]
+
+
 def _label(ref: str, profile: DatasetProfile, base: str) -> str:
+    """A column's human label; a linked table's column whose label another table also has says which table."""
     try:
-        return resolve_column(ref, profile, base)[1].label
+        table, col = resolve_column(ref, profile, base)
     except QueryError:
         return ref
+    text = human_label(col.label)
+    if table != base and any(
+        t.name != table and any(human_label(c.label) == text for c in t.columns) for t in profile.tables
+    ):
+        t = profile.table(table)
+        text += f" ({human_label(t.label if t else table)})"
+    return text
+
+
+_SAME_AS_AGG = {"sum": {"total", "sum"}, "avg": {"average", "avg", "mean"}, "min": {"minimum", "min"}, "max": {"maximum", "max"}}
 
 
 def _describe_simple(m: SimpleMeasure | Measure, profile: DatasetProfile, base: str) -> str:
     if m.agg == "count" and not m.column:
+        if len(profile.tables) == 1:
+            return "Number of rows"
         table = profile.table(base)
-        return f"Number of {table.label if table else base} rows"
-    return f"{_AGG_WORDS[m.agg]} {_label(m.column or '', profile, base)}"
+        return f"Number of rows in {human_label(table.label) if table else base}"
+    label = _label(m.column or "", profile, base)
+    first, _, rest = label.partition(" ")
+    if rest and first.lower() in _SAME_AS_AGG.get(m.agg, ()):  # 'totalAmount' -> 'Total amount', not 'Total total amount'
+        label = rest
+    return f"{_AGG_WORDS[m.agg]} {label}"
 
 
 def describe_query(q: Query, profile: DatasetProfile) -> str:
-    """Plain-English description, e.g. 'Total totalAmount, by region and month of orderDate'."""
+    """Plain-English description, e.g. 'Total amount, by region and month of order date'."""
     parts = []
     for m in q.measures:
         if m.agg == "ratio" and m.numerator and m.denominator:
-            parts.append(f"{_describe_simple(m.numerator, profile, q.base)} ÷ {_describe_simple(m.denominator, profile, q.base)}")
+            parts.append(f"{_describe_simple(m.numerator, profile, q.base)} ÷ {_mid_sentence(_describe_simple(m.denominator, profile, q.base))}")
         elif m.agg == "ratio":
-            parts.append(m.as_ or "Ratio")
+            parts.append(human_label(m.as_) if m.as_ else "Ratio")
         else:
             parts.append(_describe_simple(m, profile, q.base))
+    parts = [_sentence_start(parts[0])] + [_mid_sentence(p) for p in parts[1:]] if parts else parts
     text = " and ".join(parts)
     if q.group_by:
         groups = [
