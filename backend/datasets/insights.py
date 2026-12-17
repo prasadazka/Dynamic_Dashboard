@@ -41,13 +41,15 @@ from .query import Filter, GroupBy, Measure, Query, QueryError, Sort, compile_qu
 
 log = logging.getLogger(__name__)
 
-ANALYTICS_VERSION = 3  # bump when the analytics or their wording change: saved results are recomputed
+ANALYTICS_VERSION = 4  # bump when the analytics or their wording change: saved results are recomputed
 MAX_MEASURES = 4
 MAX_DIMENSIONS = 5
 MAX_POINTS = MAX_LINE_PERIODS  # most recent periods of a trend
 MAX_DRIVER_ITEMS = 8
 MAX_DRIVER_DIMENSIONS = 3  # per measure
-MAX_BLOCKS = 10  # drivers, breakdowns, gaps, correlations, outliers: at most this many each
+MAX_BLOCKS = 10  # drivers, breakdowns, gaps, correlations, outliers: at most this many each, for the facts
+# What the response shows of each, the most informative first (by the insights' scores).
+SHOWN = {"trends": 4, "drivers": 4, "breakdowns": 6, "gaps": 6, "correlations": 6, "outliers": 5}
 MAX_BREAKDOWN_ITEMS = 10
 MIN_GAP_ROWS = 5
 MIN_DRIVER_CHANGE = 0.05  # smaller changes are not worth explaining
@@ -71,8 +73,14 @@ _LOWER_IS_BETTER = {
 }
 _NEUTRAL = {"balance", "duration", "age", "tenure", "stay", "weight", "fuel", "discount", "debit", "credit", "price", "quantity", "minutes", "days", "kg"}
 _COORDINATE = {"lat", "latitude", "lon", "lng", "longitude"}
-# A date that says when an entity began (an enrolment, a hire): totals by it describe cohorts, not change over time.
-_ENTITY_DATE_WORDS = ("enrol", "hire", "admission", "admit", "signup", "join", "start", "birth", "dob", "registration")
+# Words (whole words of the name or label) of a date that says when an entity began (an enrolment, a
+# hire): totals by it describe cohorts, not change over time. Not "start": a campaign's or a project's
+# start date is its own time axis.
+_ENTITY_DATE_WORDS = {
+    "enrol", "enroll", "enrolled", "enrolment", "enrollment", "hire", "hired", "hiring", "admission", "admitted", "admit",
+    "signup", "join", "joined", "joining", "birth", "birthday", "birthdate", "dob", "registration", "registered",
+}
+NEUTRAL_KINDS = ("outlier", "correlation", "concentration")  # no good or bad news in themselves
 
 
 # ---------- what to analyse ----------
@@ -148,7 +156,8 @@ def _key_measures(profile: DatasetProfile, plan: DashboardPlan, base: TableProfi
             continue
         m = q.measures[0]
         if m.agg == "count" and not m.column:
-            add("count", None, k.label, "number")
+            # The fallback plan's 'Hr Employee Data records': the table's name says nothing on its own page.
+            add("count", None, "Records" if k.label.lower().endswith(" records") else k.label, "number")
         elif m.agg in ("sum", "avg") and m.column:
             try:
                 table, col = resolve_column(m.column, profile, base.name)
@@ -156,7 +165,7 @@ def _key_measures(profile: DatasetProfile, plan: DashboardPlan, base: TableProfi
                 continue
             if table == base.name and col.role == "measure" and col.is_numeric and not (m.agg == "sum" and col.hint in ("percent", "rating")):
                 add(m.agg, f"{table}.{col.name}", k.label, k.format)
-    add("count", None, f"{_pretty(base.label)} records", "number")
+    add("count", None, "Records", "number")
     for c in base.columns:
         if _usable_measure(c):
             add("avg" if _averaged(c) else "sum", f"{base.name}.{c.name}", _column_word(c))
@@ -247,9 +256,14 @@ def _evenly_spaced(col: ColumnProfile) -> bool:
 
 
 def _names_an_entity_date(col: ColumnProfile) -> bool:
-    """enrollmentDate, Hire date, signup_at, DOB...: when something began, not when something happened."""
-    words = {re.sub(r"[^a-z]", "", (col.name or "").lower()), re.sub(r"[^a-z]", "", (col.label or "").lower())}
-    return any(w in text for w in _ENTITY_DATE_WORDS for text in words)
+    """enrollmentDate, Hire date, signup_at, DOB...: when something began, not when something happened.
+    Whole words of the name or label (camelCase and underscores split; 'sign up' read as 'signup'),
+    so 'restartDate' is not a start and 'jointDate' no join."""
+    for text in (col.name or "", col.label or ""):
+        words = tokens(text)
+        if (set(words) | {a + b for a, b in zip(words, words[1:])}) & _ENTITY_DATE_WORDS:
+            return True
+    return False
 
 
 def _recorded_every_period(col: ColumnProfile, grain: str) -> bool:
@@ -907,6 +921,55 @@ def _lead(block: dict[str, Any]) -> Optional[dict[str, Any]]:
     return lead if 0 < lead["share"] <= 1 else None
 
 
+# The scores the facts rank by, also the order of the response's lists.
+def _driver_score(block: dict[str, Any], trends: list[dict[str, Any]]) -> float:
+    """The lead value's share of the change times the size of the change."""
+    lead = _lead(block)
+    trend = next((t for t in trends if t["measure"]["label"] == block["measure"]["label"]), None)
+    pct = (trend or {}).get("change") and trend["change"]["pct"]
+    return lead["share"] * abs(pct or 0) if lead else 0.0
+
+
+def _breakdown_score(block: dict[str, Any]) -> float:
+    return block["top_share"]["top3"]
+
+
+def _gap_side(block: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(the group further from overall, the other)."""
+    return (block["high"], block["low"]) if abs(block["high"]["diff_pct"]) >= abs(block["low"]["diff_pct"]) else (block["low"], block["high"])
+
+
+def _gap_score(block: dict[str, Any]) -> float:
+    return min(abs(_gap_side(block)[0]["diff_pct"]), 1.0)
+
+
+def _correlation_score(block: dict[str, Any]) -> float:
+    return abs(block["r"])
+
+
+def _outlier_score(block: dict[str, Any]) -> float:
+    ratio = block["max"] / block["threshold"] if block["threshold"] > 0 else 5.0
+    return min(ratio, 5.0) / 5.0
+
+
+def _shown(result: dict[str, Any]) -> None:
+    """Cuts the response's lists to SHOWN, the most informative first, once the facts are built from
+    all of them. A breakdown of 3 values or fewer goes: its top 3 are always 100%, and its insight
+    (if any) lists every value's share."""
+    result["breakdowns"] = [b for b in result["breakdowns"] if b["values_total"] > 3]
+    scores = {
+        "drivers": lambda d: _driver_score(d, result["trends"]),
+        "breakdowns": _breakdown_score,
+        "gaps": _gap_score,
+        "correlations": _correlation_score,
+        "outliers": _outlier_score,
+    }
+    for key, score in scores.items():
+        result[key] = sorted(result[key], key=score, reverse=True)  # stable: ties keep their order
+    for key, n in SHOWN.items():
+        result[key] = result[key][:n]
+
+
 def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
     facts: list[Fact] = []
     seen: set[tuple] = set()
@@ -976,8 +1039,6 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         lead = _lead(d)
         if lead is None or km.label not in reliable:  # beyond 100%, other values offset it; few rows: noise
             continue
-        trend = next(t for t in result["trends"] if t["measure"]["label"] == km.label)
-        pct = trend["change"]["pct"]
         way = _sign(d["total_change"])
         p1, p2 = _the_period(d["from_period"], grain), _the_period(d["to_period"], grain)
         value = _data(lead["value"])
@@ -986,7 +1047,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
             f"By {_mid(d['dimension']['label'])}, {_mid(km.label)} changed by {fmt_value(d['total_change'], fmt, cur)} from {p1} to {p2}; "
             f"{value} went from {fmt_value(lead['from'], fmt, cur)} to {fmt_value(lead['to'], fmt, cur)}."
         )
-        add("driver", lead["share"] * abs(pct or 0), headline, detail, _sentiment(d["total_change"], km.polarity), (km.label, lead["share"], lead["change"]),
+        add("driver", _driver_score(d, result["trends"]), headline, detail, _sentiment(d["total_change"], km.polarity), (km.label, lead["share"], lead["change"]),
             direction=way, values={lead["value"]: _sign(lead["change"])}, labels=(km.label, d["dimension"]["label"]))
 
     for b in result["breakdowns"]:
@@ -1000,14 +1061,14 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
             detail += f", and {b['pareto_n']} of {n} make up 80%." if 3 < b["pareto_n"] < n else "."
         else:
             detail = f"By {dim}: " + ", ".join(f"{_data(i['value'])} {fmt_pct(i['share'])}" for i in b["items"]) + "."
-        add("concentration", b["top_share"]["top3"], headline, detail, key=(b["measure"]["label"], b["top_share"]["top1"]),
+        add("concentration", _breakdown_score(b), headline, detail, key=(b["measure"]["label"], b["top_share"]["top1"]),
             values={i["value"]: 0 for i in b["items"][: 1 if n > 3 else 3]}, labels=(b["measure"]["label"], b["dimension"]["label"]))
 
     gap_by_ref = {g.measure.column: g for g in ctx.gap_measures}
     for g in result["gaps"]:
         gm = gap_by_ref[g["measure"]["ref"]]
         fmt, cur = gm.fmt, gm.currency
-        side, other = (g["high"], g["low"]) if abs(g["high"]["diff_pct"]) >= abs(g["low"]["diff_pct"]) else (g["low"], g["high"])
+        side, other = _gap_side(g)
         word = "higher" if side["diff_pct"] > 0 else "lower"
         points = abs(side["avg"] - g["overall"])
         size = f"{_trim(f'{points:,.1f}')} points" if fmt == "percent" else fmt_pct(side["diff_pct"])
@@ -1017,7 +1078,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
             f"{label} is {fmt_value(side['avg'], fmt, cur)} for {_data(side['value'])} ({side['n']} rows) and {fmt_value(other['avg'], fmt, cur)} "
             f"for {_data(other['value'])} ({other['n']} rows), against {fmt_value(g['overall'], fmt, cur)} overall, by {_mid(g['dimension']['label'])}."
         )
-        add("gap", min(abs(side["diff_pct"]), 1.0), headline, detail, key=(gm.measure.column, side["avg"], other["avg"]),
+        add("gap", _gap_score(g), headline, detail, key=(gm.measure.column, side["avg"], other["avg"]),
             direction=_sign(side["diff_pct"]), values={side["value"]: _sign(side["diff_pct"]), other["value"]: _sign(other["diff_pct"])},
             labels=(gm.label, g["dimension"]["label"]))
 
@@ -1029,7 +1090,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
         else:
             headline = f"Higher {_mid(a)} goes with lower {_mid(b)} (r = {r:.2f})"
         detail = f"Across {c['n']:,} rows with both values. A correlation shows that two figures move together, not that one causes the other."
-        add("correlation", abs(r), headline, detail, key=(r, c["n"]), direction=_sign(r), labels=(a, b))
+        add("correlation", _correlation_score(c), headline, detail, key=(r, c["n"]), direction=_sign(r), labels=(a, b))
 
     for o in result["outliers"]:
         col = o["column"]
@@ -1040,8 +1101,7 @@ def _build_facts(ctx: _Ctx, result: dict[str, Any]) -> list[Fact]:
             f"{o['count']} row{'s have' if many else ' has'} {_mid(col['label'])} above {fmt_value(o['threshold'], fmt, cur)}, far beyond the usual range; "
             f"the highest is {fmt_value(o['max'], fmt, cur)}, against a median of {fmt_value(o['median'], fmt, cur)}."
         )
-        ratio = o["max"] / o["threshold"] if o["threshold"] > 0 else 5.0
-        add("outlier", min(ratio, 5.0) / 5.0, headline, detail, key=(col["ref"],), direction=1, labels=(col["label"],))
+        add("outlier", _outlier_score(o), headline, detail, key=(col["ref"],), direction=1, labels=(col["label"],))
     return facts
 
 
@@ -1110,6 +1170,7 @@ def compute_analytics_with_facts(con, profile: DatasetProfile, plan: DashboardPl
                 log.warning("Analytics: %s skipped: %s", name, e)
     facts = _build_facts(ctx, result)
     result["insights"] = rule_insights(facts)
+    _shown(result)
     log.debug("Analytics on %s: %d queries in %.2fs, %d facts", base.name, ctx.con.queries, time.monotonic() - started, len(facts))
     return result, facts
 
@@ -1460,10 +1521,13 @@ def _data(text: Any) -> str:
 
 
 def _narrated_sentiment(cited: list[Fact], said: Any) -> str:
-    """A rise or fall that is good or bad news keeps the fact's sentiment; otherwise the AI's."""
+    """A rise or fall that is good or bad news keeps the fact's sentiment; an outlier, a correlation
+    or a share (the insight's own kind) is neutral; otherwise the AI's."""
     for f in cited:
         if f.kind in ("trend", "driver") and f.sentiment != "neutral":
             return f.sentiment
+    if cited[0].kind in NEUTRAL_KINDS:
+        return "neutral"
     return said if said in ("positive", "negative", "neutral") else "neutral"
 
 

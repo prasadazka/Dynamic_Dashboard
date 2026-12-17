@@ -318,3 +318,12 @@ def test_every_sample_gets_analytics_quickly(tmp_path, name):
     result = service.analytics(dataset_id)
     assert _time.monotonic() - started < 5, name
     assert len(result["insights"]) >= 3, (name, result["insights"])
+
+
+def test_columns_have_readable_names_for_display(retail_service):
+    service, dataset_id = retail_service
+    orders = next(t for t in service.get(dataset_id)["tables"] if t["name"] == "orders")
+    by_name = {c["name"]: c for c in orders["columns"]}
+    assert by_name["total_amount"]["display"] == "Total Amount"
+    assert by_name["customer_id"]["display"] == "Customer ID"
+    assert by_name["total_amount"]["label"] == next(c.label for t in service._profile(dataset_id).tables if t.name == "orders" for c in t.columns if c.name == "total_amount")

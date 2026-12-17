@@ -19,7 +19,7 @@ from .execute import execute_dashboard, filter_options
 from .ingest import ingest_files
 from .insights import ANALYTICS_VERSION, compute_analytics_with_facts, explore_options, narrate
 from .models import DatasetProfile
-from .plan import DashboardPlan, plan_dashboard
+from .plan import DashboardPlan, _pretty, plan_dashboard
 from .profile import profile_dataset
 from .query import Filter, Query, compile_query, describe_query
 from .store import DatasetStore, new_dataset_id
@@ -51,7 +51,8 @@ class TableNotFound(Exception):
 def _public_column(c) -> dict[str, Any]:
     return {
         "name": c.name,
-        "label": c.label,
+        "label": c.label,  # the header as in the file
+        "display": _pretty(c.label),  # 'customerName' -> 'Customer Name', as the rest of the page says it
         "dtype": c.dtype,
         "role": c.role,
         "hint": c.hint,

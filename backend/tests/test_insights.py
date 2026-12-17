@@ -236,10 +236,13 @@ def test_a_failing_analysis_is_skipped(monthly, monkeypatch):
     def broken(ctx):
         raise duckdb.Error("boom")
 
+    ran = []
+    real = insights._breakdowns
     monkeypatch.setattr(insights, "_trends", broken)
+    monkeypatch.setattr(insights, "_breakdowns", lambda ctx: ran.append(1) or real(ctx))
     result = _run(monthly)
     assert result["trends"] == [] and result["drivers"] == []
-    assert result["breakdowns"]  # the rest still ran
+    assert ran  # the rest still ran (region's two values give no breakdown card)
 
 
 def test_query_count_is_bounded(retail, caplog):
@@ -537,7 +540,7 @@ def test_sentiment_follows_the_direction_of_the_fact():
         (["f3"], "Support's average salary is 23.4% lower than overall", "$70,000 against $91,360 overall.", "negative"),
     )
     out = narrate(llm, facts, {"title": "t", "domain": "d"})
-    assert [i["sentiment"] for i in out] == ["negative", "positive", "negative"]
+    assert [i["sentiment"] for i in out] == ["negative", "neutral", "negative"]  # a share is no good or bad news
 
 
 def _injected_frame() -> pd.DataFrame:
@@ -739,3 +742,95 @@ def test_the_trend_detail_names_the_first_driver_with_a_real_lead(monthly, monke
     _, facts = _analyse(monthly)
     fact = next(f for f in facts if f.kind == "trend" and f.headline.endswith("Nov 2023") and "revenue" in f.headline)
     assert "By region, A accounts for 78.1% of the drop" in fact.detail
+
+
+# ---------- browser check on the samples ----------
+@pytest.mark.parametrize("name, label, entity", [
+    ("enrollmentDate", "enrollmentDate", True),
+    ("hire_date", "Hire date", True),
+    ("hiredAt", "hiredAt", True),
+    ("date_of_birth", "Date of birth", True),
+    ("dob", "DOB", True),
+    ("signup_at", "Sign-up at", True),
+    ("joined_on", "joinedOn", True),
+    ("registration_date", "registrationDate", True),
+    ("admission_date", "admissionDate", True),
+    ("start_date", "startDate", False),  # a campaign's or a project's own time axis
+    ("restart_date", "restartDate", False),  # whole words, not substrings
+    ("joint_date", "jointDate", False),
+    ("order_date", "orderDate", False),
+])
+def test_entity_dates_are_named_by_whole_words(name, label, entity):
+    from types import SimpleNamespace
+
+    assert insights._names_an_entity_date(SimpleNamespace(name=name, label=label)) is entity
+
+
+def test_a_campaign_start_date_is_its_time_axis_but_enrolment_and_hire_dates_are_cohorts(load):
+    marketing = _run(load("marketing_campaign_data.csv"))
+    assert marketing["date_column"]["label"] == "Start Date"
+    assert [t for t in marketing["trends"] if t["measure"]["agg"] in ("sum", "avg")], [t["measure"]["label"] for t in marketing["trends"]]
+    for name in ("education_student_data.csv", "hr_employee_data.csv"):
+        assert [t["measure"]["agg"] for t in _run(load(name))["trends"]] == ["count"], name
+
+
+def test_the_row_count_is_called_records(load):
+    result = _run(load("hr_employee_data.csv"))
+    assert [t["measure"]["label"] for t in result["trends"]] == ["Records"]
+    assert all("Hr Employee Data" not in i["headline"] + i["detail"] for i in result["insights"])
+
+
+def test_outliers_are_neutral_news(tmp_path):
+    rng = np.random.default_rng(4)
+    revenue = rng.normal(100, 10, 200).round(2)
+    revenue[:2] = [5000, 6000]
+    data = _load(tmp_path, {"sales": pd.DataFrame({"orderId": [f"O{i}" for i in range(200)], "revenue": revenue})})
+    result, facts = _analyse(data)
+    assert result["outliers"] and [f.sentiment for f in facts if f.kind == "outlier"] == ["neutral"]
+    assert all(i["sentiment"] == "neutral" for i in result["insights"] if i["kind"] == "outlier")
+
+
+def test_narrated_outliers_correlations_and_concentrations_are_neutral():
+    facts = _review_facts() + [
+        Fact("f5", "outlier", "outliers", 0.9, "2 unusually high revenue values", "2 rows have revenue above $5,000, far beyond the usual range; the highest is $9,000, against a median of $100.", "neutral",
+             direction=1, labels=("Revenue",)),
+    ]
+    llm = _ai(
+        (["f1"], "Revenue fell 18% in Nov 2024", "Revenue went from $120,400 to $98,700.", "positive"),
+        (["f2"], "Electronics makes up 31% of revenue", "The top 3 of 12 make up 62%.", "positive"),
+        (["f4"], "Higher yield goes with lower downtime minutes", "r = -0.96 across 50 rows.", "positive"),
+        (["f5"], "2 unusually high revenue values", "The highest is $9,000 against a median of $100.", "positive"),
+        (["f5", "f1"], "2 unusually high revenue values", "Revenue went from $120,400 to $98,700; the highest is $9,000.", "positive"),
+    )
+    out = narrate(llm, facts, {"title": "t", "domain": "d"})
+    assert [i["sentiment"] for i in out] == ["negative", "neutral", "neutral", "neutral", "negative"]
+
+
+def test_response_lists_are_capped_to_the_most_informative(load):
+    caps = {"trends": 4, "drivers": 4, "breakdowns": 6, "gaps": 6, "correlations": 6, "outliers": 5}
+    from backend.tests.fixtures import SAMPLE_FILES
+
+    for name in SAMPLE_FILES:
+        result, facts = _analyse(load(name))
+        for key, cap in caps.items():
+            assert len(result[key]) <= cap, (name, key, len(result[key]))
+        # A dimension of 3 values or fewer says no more than its own split: no card ("Top 3 = 100%").
+        assert all(b["values_total"] > 3 for b in result["breakdowns"]), name
+        tops = [b["top_share"]["top3"] for b in result["breakdowns"]]
+        assert tops == sorted(tops, reverse=True), name
+        gaps = [min(max(abs(g["high"]["diff_pct"]), abs(g["low"]["diff_pct"])), 1.0) for g in result["gaps"]]
+        assert gaps == sorted(gaps, reverse=True), name
+        rs = [abs(c["r"]) for c in result["correlations"]]
+        assert rs == sorted(rs, reverse=True), name
+
+    retail = _run(load("retail_sales_data.csv"))
+    assert len(retail["drivers"]) == 4 and len(retail["breakdowns"]) == 6 and len(retail["gaps"]) == 6
+    hr = _run(load("hr_employee_data.csv"))
+    assert any(i["headline"] == "Attrition risk: Low makes up 58% of records" for i in hr["insights"])  # a 3-value split: insight, no card
+
+
+def test_drivers_are_ordered_by_their_insight_score(load):
+    result = _run(load("retail_sales_data.csv"))
+    pct = {t["measure"]["label"]: abs(t["change"]["pct"]) for t in result["trends"] if t["change"]}
+    scores = [(insights._lead(d) or {"share": 0})["share"] * pct[d["measure"]["label"]] for d in result["drivers"]]
+    assert scores == sorted(scores, reverse=True)
