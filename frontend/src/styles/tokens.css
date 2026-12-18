@@ -1,0 +1,61 @@
+/*
+ * Savant AI design tokens: cool slate canvas, white panels, deep-navy navigation,
+ * one indigo brand colour. Tailwind's primary / gray scales are mapped onto these
+ * (tailwind.config.js) so pages not yet redesigned already sit on the same palette.
+ */
+:root {
+  /* surfaces */
+  --canvas: #f3f1fa;
+  --panel: #ffffff;
+  --sunken: #e6e2f5;
+
+  /* text */
+  --text: #1f1a3d;
+  --text-2: #453f68;
+  --mute: #766f98;
+  --faint: #d3cde8;
+
+  /* lines */
+  --line: rgba(31, 26, 61, 0.1);
+  --line-2: rgba(31, 26, 61, 0.18);
+
+  /* brand */
+  --brand: #6a4fe0;
+  --brand-600: #5439c4;
+  --brand-soft: #efeafd;
+  --brand-ink: #3f2a99;
+
+  /* navigation (dark) */
+  --nav-bg: #1f1a3d;
+  --nav-2: #ffffff;
+  --nav-line: rgba(255, 255, 255, 0.08);
+  --nav-text: #766f98;
+  --nav-text-hi: #ffffff;
+
+  /* status */
+  --ok: #12936b;
+  --gold: #ff9f80;
+  --gold-600: #f08a68;
+  --warn: #d98a0b;
+  --bad: #d64545;
+
+  /* type */
+  --font-display: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* shape + depth */
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+  --shadow-card: 0 1px 2px rgba(31, 26, 61, 0.05), 0 1px 1px rgba(31, 26, 61, 0.03);
+  --shadow-float: 0 16px 40px -12px rgba(31, 26, 61, 0.25);
+
+  /* motion */
+  --ease: cubic-bezier(0.22, 0.8, 0.24, 1);
+
+  /* layout */
+  --sidebar-w: 256px;
+  --sidebar-w-rail: 72px;
+  --header-h: 64px;
+}

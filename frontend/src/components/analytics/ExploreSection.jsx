@@ -1,16 +1,17 @@
-import { useEffect, useId, useMemo, useState } from 'react'
-import { FiAlertCircle, FiRefreshCw } from 'react-icons/fi'
+import { memo, Children, useEffect, useId, useMemo, useState } from 'react'
+import { FiAlertCircle, FiBarChart2, FiGrid, FiPieChart, FiRefreshCw, FiTrendingUp } from 'react-icons/fi'
 import { runQuery } from '../../api/datasets'
 import ChartCard from '../dataset/ChartCard'
 import { filterNote } from '../dataset/FilterBar'
+import UiSelect from '../ui/Select'
 import { Section } from './common'
 
 const AGG_LABELS = { sum: 'Total', avg: 'Average', min: 'Minimum', max: 'Maximum', count: 'Count', count_distinct: 'Distinct count' }
 const CHART_TYPES = [
-  { value: 'bar', label: 'Bar' },
-  { value: 'line', label: 'Line' },
-  { value: 'pie', label: 'Pie' },
-  { value: 'table', label: 'Table' },
+  { value: 'bar', label: 'Bar', Icon: FiBarChart2 },
+  { value: 'line', label: 'Line', Icon: FiTrendingUp },
+  { value: 'pie', label: 'Pie', Icon: FiPieChart },
+  { value: 'table', label: 'Table', Icon: FiGrid },
 ]
 const TOP_N = [10, 20, 50]
 const GRAIN_ORDER = ['day', 'week', 'month', 'quarter', 'year']
@@ -65,25 +66,53 @@ function percentScale(measure, agg, tables) {
   return fraction ? 100 : 1
 }
 
+// Same shape as a native <select> with <option> children, drawn with the themed dropdown.
 const Select = ({ label, value, onChange, children, disabled = false }) => {
   const id = useId()
+  const options = Children.toArray(children).map((c) => ({ value: c.props.value, label: Array.isArray(c.props.children) ? c.props.children.join('') : String(c.props.children) }))
   return (
-    <div className="flex flex-col min-w-0">
-      <label htmlFor={id} className="text-[11px] font-medium text-gray-500 mb-0.5">
+    <div className="flex min-w-0 flex-col">
+      <label htmlFor={id} className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
         {label}
       </label>
-      <select
-        id={id}
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
-        className="border border-gray-300 rounded-md px-2 py-1 text-sm max-w-[16rem] disabled:bg-gray-50 disabled:text-gray-400"
-      >
-        {children}
-      </select>
+      <UiSelect id={id} value={value} onChange={onChange} options={options} disabled={disabled} />
     </div>
   )
 }
+
+const Group = ({ title, step, children }) => (
+  <fieldset className="space-y-3 border-0 p-0">
+    <legend className="mb-3 flex items-center gap-2 text-[12px] font-bold uppercase tracking-[0.08em] text-gray-500">
+      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-brand-soft text-[11px] text-brand-ink">{step}</span>
+      {title}
+    </legend>
+    {children}
+  </fieldset>
+)
+
+const Segmented = ({ label, value, onChange, items }) => (
+  <div>
+    <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-500">{label}</p>
+    <div role="radiogroup" aria-label={label} className="flex gap-1 rounded-xl bg-sunken p-1">
+      {items.map(({ value: v, label: l, Icon }) => {
+        const on = v === value
+        return (
+          <button
+            key={v}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            onClick={() => onChange(v)}
+            className={`flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg text-[12px] font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand ${on ? 'bg-white text-brand-ink shadow-card' : 'text-gray-600 hover:text-text'}`}
+          >
+            {Icon && <Icon className="h-3.5 w-3.5" aria-hidden="true" />}
+            {l}
+          </button>
+        )
+      })}
+    </div>
+  </div>
+)
 
 const ExploreSection = ({ dataset, filters, options, accent }) => {
   const explore = dataset.explore
@@ -179,58 +208,62 @@ const ExploreSection = ({ dataset, filters, options, accent }) => {
 
   return (
     <Section id="explore" title="Explore" subtitle="Build your own chart. It uses the current filters.">
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 px-4 py-3 flex flex-wrap items-end gap-3">
-        <Select label="Measure" value={mi} onChange={chooseMeasure}>
-          {measures.map((m, i) => (
-            <option key={`${i}-${m.ref}`} value={i}>
-              {m.label}
-            </option>
-          ))}
-        </Select>
-        <Select label="Calculation" value={agg} onChange={setAgg} disabled={(measure?.aggs || []).length < 2}>
-          {(measure?.aggs || []).map((a) => (
-            <option key={a} value={a}>
-              {a === 'count' && !measure.ref ? 'Count' : AGG_LABELS[a] || a}
-            </option>
-          ))}
-        </Select>
-        <Select label="Group by" value={gi} onChange={chooseGroup}>
-          {groups.map((g, i) => (
-            <option key={`${i}-${g.ref}`} value={i}>
-              {g.label}
-            </option>
-          ))}
-        </Select>
-        {grains.length > 0 && (
-          <Select label="Period" value={activeGrain} onChange={setGrain}>
-            {grains.map((g) => (
-              <option key={g} value={g}>
-                {g.charAt(0).toUpperCase() + g.slice(1)}
-              </option>
-            ))}
-          </Select>
-        )}
-        <Select label="Chart" value={type} onChange={setType}>
-          {CHART_TYPES.map((t) => (
-            <option key={t.value} value={t.value}>
-              {t.label}
-            </option>
-          ))}
-        </Select>
-        <Select label={group?.kind === 'date' ? 'Latest periods' : 'Top'} value={topN} onChange={(v) => setTopN(Number(v))}>
-          {TOP_N.map((n) => (
-            <option key={n} value={n}>
-              {n}
-            </option>
-          ))}
-        </Select>
-        {loading && (
-          <span role="status" className="mb-1.5 text-xs text-gray-500">
-            Loading…
-          </span>
-        )}
-      </div>
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[300px_minmax(0,1fr)]">
+        <aside aria-label="Chart builder" className="space-y-6 self-start rounded-2xl border border-line bg-white p-5 shadow-card">
+          <Group step={1} title="Measure">
+            <Select label="What to measure" value={mi} onChange={chooseMeasure}>
+              {measures.map((m, i) => (
+                <option key={`${i}-${m.ref}`} value={i}>
+                  {m.label}
+                </option>
+              ))}
+            </Select>
+            <Select label="Calculation" value={agg} onChange={setAgg} disabled={(measure?.aggs || []).length < 2}>
+              {(measure?.aggs || []).map((a) => (
+                <option key={a} value={a}>
+                  {a === 'count' && !measure.ref ? 'Count' : AGG_LABELS[a] || a}
+                </option>
+              ))}
+            </Select>
+          </Group>
+          <Group step={2} title="Group by">
+            <Select label="Split by" value={gi} onChange={chooseGroup}>
+              {groups.map((g, i) => (
+                <option key={`${i}-${g.ref}`} value={i}>
+                  {g.label}
+                </option>
+              ))}
+            </Select>
+            {grains.length > 0 && (
+              <Select label="Period" value={activeGrain} onChange={setGrain}>
+                {grains.map((g) => (
+                  <option key={g} value={g}>
+                    {g.charAt(0).toUpperCase() + g.slice(1)}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </Group>
+          <Group step={3} title="Display">
+            <Segmented label="Chart" value={type} onChange={setType} items={CHART_TYPES} />
+            <Segmented
+              label={group?.kind === 'date' ? 'Latest periods' : 'Show top'}
+              value={topN}
+              onChange={setTopN}
+              items={TOP_N.map((n) => ({ value: n, label: String(n) }))}
+            />
+          </Group>
+          <p className="border-t border-line pt-3 text-[12px] text-gray-500">
+            Uses the filters above.{' '}
+            {loading && (
+              <span role="status" className="font-medium text-brand">
+                Updating…
+              </span>
+            )}
+          </p>
+        </aside>
 
+        <div className="min-w-0 space-y-4">
       {error && (
         <div role="alert" className="flex items-start sm:items-center justify-between gap-3 bg-red-50 border border-red-200 text-red-800 rounded-xl px-4 py-2.5 text-sm">
           <p className="flex items-start gap-2">
@@ -248,10 +281,12 @@ const ExploreSection = ({ dataset, filters, options, accent }) => {
           <ChartCard chart={chart} accent={accent} currency={chart.currency} filterNote={note} />
         </div>
       ) : (
-        !error && <div className="h-72 bg-gray-100 rounded-2xl animate-pulse" aria-hidden="true" />
+        !error && <div className="h-72 animate-pulse rounded-2xl bg-sunken" aria-hidden="true" />
       )}
+        </div>
+      </div>
     </Section>
   )
 }
 
-export default ExploreSection
+export default memo(ExploreSection)

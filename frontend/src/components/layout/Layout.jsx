@@ -44,15 +44,15 @@ const Layout = ({ children }) => {
   }, [pathname, wide, dispatch])
 
   return (
-    <div className="flex h-screen overflow-hidden bg-gray-50">
+    <div className="flex h-screen overflow-hidden bg-canvas">
       <Sidebar isOpen={sidebarOpen} wide={wide} />
       {!wide && sidebarOpen && (
-        <div className="fixed inset-0 z-20 bg-black/30" aria-hidden="true" onClick={() => dispatch(setSidebarOpen(false))} />
+        <div className="fixed inset-0 z-20 bg-gray-900/30" aria-hidden="true" onClick={() => dispatch(setSidebarOpen(false))} />
       )}
       <div className="flex flex-col flex-1 w-0 overflow-hidden">
-        <Header toggleSidebar={() => dispatch(toggleSidebar())} isSidebarOpen={sidebarOpen} />
-        <main className="relative flex-1 overflow-y-auto focus:outline-none p-4">
-          <div className="container px-4 py-6 mx-auto">{children}</div>
+        <Header toggleSidebar={() => dispatch(toggleSidebar())} isSidebarOpen={sidebarOpen} wide={wide} />
+        <main className="relative flex-1 min-h-0 overflow-y-auto focus:outline-none">
+          <div className="mx-auto w-full max-w-[1440px] px-4 py-6 md:px-8 md:py-8">{children}</div>
         </main>
       </div>
     </div>

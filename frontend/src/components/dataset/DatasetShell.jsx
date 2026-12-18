@@ -1,6 +1,6 @@
 // Pieces shared by the dataset pages (Dashboard, Analytics).
 import { Link, NavLink, useSearchParams } from 'react-router-dom'
-import { FiAlertCircle, FiBarChart2, FiHome, FiRefreshCw, FiX } from 'react-icons/fi'
+import { FiAlertCircle, FiBarChart2, FiHome, FiMessageSquare, FiRefreshCw, FiX } from 'react-icons/fi'
 import DatasetChat from './DatasetChat'
 import { datasetPaths, filterSearch } from '../../utils/datasetPaths'
 
@@ -51,13 +51,14 @@ export const ChatPanel = ({ open, dataset, filters, theme, onClose }) => {
   if (!open) return null
   if (dataset.chat_enabled) return <DatasetChat datasetId={dataset.id} filters={filters} theme={theme} onClose={onClose} />
   return (
-    <div role="status" className="fixed bottom-6 right-6 z-50 bg-white border border-gray-200 shadow-xl rounded-xl p-4 pr-10 text-sm text-gray-700 max-w-xs">
-      The chatbot isn&apos;t available on this server right now.
+    <div role="status" className="fixed bottom-6 right-6 z-50 flex max-w-xs animate-[panel-in_220ms_ease-out] items-start gap-3 rounded-2xl border border-line-2 bg-white p-4 pr-11 text-sm text-gray-700 shadow-float">
+      <span className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand"><FiMessageSquare className="h-[18px] w-[18px]" aria-hidden="true" /></span>
+      <span><span className="block font-semibold text-text">Ask Data is off</span>The chatbot isn&apos;t available on this server right now.</span>
       <button
         type="button"
         aria-label="Close"
         onClick={onClose}
-        className="absolute top-2 right-2 p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100"
+        className="absolute right-2.5 top-2.5 rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-sunken hover:text-gray-700"
       >
         <FiX className="w-4 h-4" aria-hidden="true" />
       </button>
@@ -66,7 +67,7 @@ export const ChatPanel = ({ open, dataset, filters, theme, onClose }) => {
 }
 
 // Dashboard | Analytics switch under the header; keeps the filters.
-export const ViewTabs = ({ datasetId, theme }) => {
+export const ViewTabs = ({ datasetId }) => {
   const [searchParams] = useSearchParams()
   const search = filterSearch(searchParams)
   const paths = datasetPaths(datasetId)
@@ -75,21 +76,20 @@ export const ViewTabs = ({ datasetId, theme }) => {
     { to: paths.analytics, label: 'Analytics', Icon: FiBarChart2 },
   ]
   return (
-    <nav aria-label="Dataset views" className="flex">
-      <div className="inline-flex items-center gap-1 bg-white border border-gray-100 shadow-sm rounded-xl p-1">
+    <nav aria-label="Dataset views" className="border-b border-line-2">
+      <div className="-mb-px flex items-center gap-1">
         {tabs.map(({ to, label, Icon }) => (
           <NavLink
             key={label}
             to={{ pathname: to, search }}
             end
             className={({ isActive }) =>
-              `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 ${
-                isActive ? 'text-white shadow-sm' : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+              `inline-flex items-center gap-2 border-b-2 px-4 py-3 text-sm font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+                isActive ? 'border-brand text-brand-ink' : 'border-transparent text-gray-500 hover:text-text hover:border-gray-300'
               }`
             }
-            style={({ isActive }) => (isActive ? { background: theme.accentFrom } : undefined)}
           >
-            <Icon className="w-4 h-4" aria-hidden="true" />
+            <Icon className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
             {label}
           </NavLink>
         ))}

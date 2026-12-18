@@ -1,46 +1,69 @@
-/* Import Tailwind directives */
+@import './styles/tokens.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-/* Custom base styles */
 @layer base {
   html {
-    font-family: 'Inter', system-ui, sans-serif;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
-  
-  body {
-    @apply bg-gray-50 text-gray-900 min-h-screen;
-  }
-  
-  h1 {
-    @apply text-2xl font-bold md:text-3xl;
-  }
-  
-  h2 {
-    @apply text-xl font-bold md:text-2xl;
-  }
-  
-  h3 {
-    @apply text-lg font-bold md:text-xl;
-  }
+  body { @apply bg-canvas text-text min-h-screen; }
+  /* Type system, one style per role:
+       Heading      h1, h2                         Plus Jakarta Sans 600, tight
+       Subheading   h3 to h6, card + section titles Plus Jakarta Sans 600
+       Button       button, .btn                   Plus Jakarta Sans 600
+       Tab / nav    role=tab, nav links            Plus Jakarta Sans 500 (600 when selected)
+       Big number   .num                           Plus Jakarta Sans 600
+       Body         p, li, td, inputs              Inter 400
+       Label        .eyebrow, small caps labels    IBM Plex Mono 500, wide tracking
+       Code         pre, code                      IBM Plex Mono */
+  h1, h2, h3, h4, h5, h6 { font-family: var(--font-display); text-wrap: balance; }
+  h1 { @apply text-2xl font-semibold tracking-[-0.025em] leading-[1.15] md:text-[30px]; }
+  h2 { @apply text-xl font-semibold tracking-[-0.02em] leading-tight md:text-[22px]; }
+  h3 { @apply text-lg font-semibold tracking-[-0.015em] leading-snug; }
+  h4, h5, h6 { @apply font-semibold tracking-[-0.01em]; }
+
+  button, .btn { font-family: var(--font-display); font-weight: 600; letter-spacing: 0; }
+  [role='tab'], nav a { font-family: var(--font-display); font-weight: 500; letter-spacing: 0; }
+  [role='tab'][aria-selected='true'], nav a[aria-current='page'] { font-weight: 600; }
+
+  body, p, li, td, th, label, input, select, textarea, [role='combobox'], [role='option'] { font-family: var(--font-sans); }
+  p, li, td, label { text-wrap: pretty; }
+  ::selection { background: #d6cbfa; color: #1f1a3d; }
+  :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #d3cde8; border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: #a39cc4; }
 }
 
-/* Custom components */
 @layer components {
-  .btn {
-    @apply px-4 py-2 rounded-md font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2;
+  .btn { @apply inline-flex items-center justify-center gap-2 px-4 h-10 rounded-[10px] text-sm font-semibold transition-colors focus:outline-none; }
+  .btn-primary { @apply bg-brand text-white hover:bg-brand-600 shadow-card; }
+  .btn-secondary { @apply bg-panel text-text border border-line-2 hover:bg-sunken; }
+  .card { @apply bg-panel rounded-2xl border border-line shadow-card p-4; }
+  .eyebrow { @apply text-[11px] font-medium uppercase tracking-[0.08em] text-mute; font-family: var(--font-mono); }
+  /* Loading placeholder: a soft sweep of light across a lilac block. */
+  .skeleton {
+    background-color: var(--sunken);
+    background-image: linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.65) 50%, transparent 100%);
+    background-size: 220% 100%;
+    background-repeat: no-repeat;
+    animation: skeleton-sweep 1.4s ease-in-out infinite;
   }
-  
-  .btn-primary {
-    @apply bg-primary-600 text-white hover:bg-primary-700 focus:ring-primary-500;
-  }
-  
-  .btn-secondary {
-    @apply bg-secondary-600 text-white hover:bg-secondary-700 focus:ring-secondary-500;
-  }
-  
-  .card {
-    @apply bg-white rounded-lg shadow-md p-4;
-  }
+  .tabular { font-variant-numeric: tabular-nums; }
+  /* Big figures (KPI values, headline numbers). */
+  .num { font-family: var(--font-display); font-variant-numeric: tabular-nums; letter-spacing: -0.03em; }
+}
+
+@keyframes skeleton-sweep {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }

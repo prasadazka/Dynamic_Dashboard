@@ -1,126 +1,133 @@
+import { FiArrowRight, FiCpu, FiDownload, FiFileText, FiLock, FiPieChart, FiUploadCloud, FiZap } from 'react-icons/fi'
 import FileUpload from '../components/upload/FileUpload'
+import { DOMAIN_THEMES } from '../utils/domainTheme'
 
-const Upload = () => {
-  return (
-    <div className="py-8">
-      <div className="max-w-3xl mx-auto">
-        <div className="text-center mb-8">
-          <h1 className="text-3xl font-bold mb-4 text-primary-700">
-            Savant AI
-          </h1>
-          <p className="text-lg text-gray-600 max-w-2xl mx-auto">
-            Upload spreadsheets and Savant AI links related sheets, builds a dashboard for your data, and answers questions about it in plain English.
-          </p>
-        </div>
+const ICON = { strokeWidth: 1.75, 'aria-hidden': true }
 
-        <div className="bg-white rounded-lg shadow-lg p-6">
-          <FileUpload />
-        </div>
+const STEPS = [
+  {
+    Icon: FiUploadCloud,
+    title: 'Upload',
+    text: 'Drop CSV or Excel files. Sheets that share keys, like orders and customers, are linked automatically.',
+  },
+  {
+    Icon: FiCpu,
+    title: 'Analyze',
+    text: 'Savant AI profiles every column and plans the KPIs and charts that fit your data.',
+  },
+  {
+    Icon: FiPieChart,
+    title: 'Visualize',
+    text: 'Filter the dashboard, share its link, and ask questions. Every answer is calculated from your data.',
+  },
+]
 
-        {/* Sample data — download a curated bundle to try the demo */}
-        <div className="mt-6 bg-gradient-to-r from-primary-50 to-white border border-primary-100 rounded-lg p-5 flex flex-col sm:flex-row items-start sm:items-center gap-4">
-          <div className="flex-shrink-0 h-10 w-10 rounded-lg bg-primary-100 text-primary-700 flex items-center justify-center">
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
-            </svg>
-          </div>
-          <div className="flex-1 min-w-0">
-            <h3 className="text-sm font-semibold text-gray-900">First time here? Try the demo.</h3>
-            <p className="text-xs text-gray-600 mt-0.5 leading-relaxed">
-              Download a bundle of nine ready-to-use sample CSVs covering Retail, Finance, Healthcare,
-              HR, Education, Manufacturing, Logistics, Marketing, and an unmapped (Generic) dataset.
-              Unzip it, then upload any file to see Savant AI build a dashboard for it.
-            </p>
-          </div>
-          <a
-            href="/sample_data.zip"
-            download="sample_data.zip"
-            className="flex-shrink-0 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-sm font-semibold shadow-sm transition-colors"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
-            </svg>
-            Download Sample Data
-          </a>
-        </div>
+const FACTS = [
+  { Icon: FiFileText, label: 'CSV, XLSX, XLSM' },
+  { Icon: FiZap, label: 'Dashboard in under a minute' },
+  { Icon: FiLock, label: 'Up to 30 MB per upload' },
+]
 
-        <div className="mt-12">
-          <h2 className="text-2xl font-bold mb-6 text-center">How It Works</h2>
+const DOMAINS = Object.values(DOMAIN_THEMES).filter((t) => t.id !== 'Generic')
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            <div className="bg-white p-6 rounded-lg shadow-md transition-transform hover:scale-105">
-              <div className="text-primary-600 mb-3 flex justify-center">
-                <svg
-                  className="w-12 h-12"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                  xmlns="http://www.w3.org/2000/svg"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"
-                  />
-                </svg>
-              </div>
-              <h3 className="text-xl font-semibold mb-2 text-center">Upload</h3>
-              <p className="text-gray-600 text-center">
-                Upload CSV or Excel files. Sheets that share keys, like orders and customers, are linked automatically.
-              </p>
-            </div>
-
-            <div className="bg-white p-6 rounded-lg shadow-md transition-transform hover:scale-105">
-              <div className="text-primary-600 mb-3 flex justify-center">
-                <svg
-                  className="w-12 h-12"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                  xmlns="http://www.w3.org/2000/svg"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"
-                  />
-                </svg>
-              </div>
-              <h3 className="text-xl font-semibold mb-2 text-center">Analyze</h3>
-              <p className="text-gray-600 text-center">
-                Savant AI profiles every column and plans the KPIs and charts that fit your data.
-              </p>
-            </div>
-
-            <div className="bg-white p-6 rounded-lg shadow-md transition-transform hover:scale-105">
-              <div className="text-primary-600 mb-3 flex justify-center">
-                <svg
-                  className="w-12 h-12"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                  xmlns="http://www.w3.org/2000/svg"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
-                  />
-                </svg>
-              </div>
-              <h3 className="text-xl font-semibold mb-2 text-center">Visualize</h3>
-              <p className="text-gray-600 text-center">
-                Filter the dashboard, share its link, and ask questions. Every answer is calculated from your data.
-              </p>
-            </div>
-          </div>
-        </div>
+const Upload = () => (
+  <div className="space-y-8">
+    {/* intro */}
+    <section className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+      <div className="max-w-2xl">
+        <p className="eyebrow mb-2">Savant AI</p>
+        <h1 className="text-text">
+          Turn spreadsheets into <span className="text-brand">a dashboard.</span>
+        </h1>
+        <p className="mt-3 text-[16px] leading-relaxed text-gray-600">
+          Upload your files. Savant AI links related sheets, builds a dashboard for your data, and answers questions about it in plain English.
+        </p>
       </div>
-    </div>
-  )
-}
+      <ul className="flex flex-wrap gap-2" aria-label="Highlights">
+        {FACTS.map(({ Icon, label }) => (
+          <li key={label} className="inline-flex items-center gap-2 h-9 px-3.5 rounded-full bg-white border border-line-2 text-[13px] font-medium text-gray-700">
+            <Icon className="w-4 h-4 text-brand" {...ICON} />
+            {label}
+          </li>
+        ))}
+      </ul>
+    </section>
+
+    {/* upload + side panel */}
+    <section className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_380px]">
+      <div className="card !p-6 md:!p-8">
+        <div className="mb-5">
+          <h2 className="!text-lg md:!text-xl">Upload your data</h2>
+          <p className="mt-1 text-sm text-mute">Add one file, several files, or a workbook with several sheets.</p>
+        </div>
+        <FileUpload />
+      </div>
+
+      <aside className="space-y-6" aria-label="Help">
+        <div className="relative overflow-hidden rounded-2xl bg-brand p-6 text-white shadow-card">
+          <div className="absolute -right-10 -top-10 h-36 w-36 rounded-full bg-white/10" aria-hidden="true" />
+          <div className="absolute -right-2 top-16 h-20 w-20 rounded-full bg-white/10" aria-hidden="true" />
+          <div className="relative">
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/15">
+              <FiDownload className="w-5 h-5" {...ICON} />
+            </span>
+            <h3 className="mt-4 text-lg font-semibold text-white">First time here? Try the demo.</h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-white/80">
+              Nine ready-to-use sample CSVs, one for each domain below. Unzip, upload any file, and watch the dashboard build itself.
+            </p>
+            <a
+              href="/sample_data.zip"
+              download="sample_data.zip"
+              className="mt-5 inline-flex items-center gap-2 h-10 px-4 rounded-xl bg-white text-brand-ink text-[13px] font-semibold hover:bg-brand-soft transition-colors"
+            >
+              <FiDownload className="w-4 h-4" {...ICON} />
+              Download sample data
+            </a>
+          </div>
+        </div>
+
+        <div className="card">
+          <h3 className="text-[15px] font-semibold">Built for your domain</h3>
+          <p className="mt-1 text-sm text-mute">KPIs and charts adapt to what your columns describe.</p>
+          <ul className="mt-4 flex flex-wrap gap-2">
+            {DOMAINS.map(({ id, label, Icon }) => (
+              <li key={id} className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-canvas border border-line text-[12.5px] font-medium text-gray-700">
+                <Icon className="w-3.5 h-3.5 text-brand" {...ICON} />
+                {label}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </aside>
+    </section>
+
+    {/* how it works */}
+    <section aria-labelledby="how-it-works">
+      <div className="mb-4 flex items-center gap-3">
+        <h2 id="how-it-works" className="!text-lg md:!text-xl">How it works</h2>
+        <span className="h-px flex-1 bg-line-2" aria-hidden="true" />
+      </div>
+      <ol className="grid gap-4 md:grid-cols-3 md:gap-6">
+        {STEPS.map(({ Icon, title, text }, i) => (
+          <li key={title} className="card group relative animate-rise !p-6 transition-shadow hover:shadow-float motion-reduce:animate-none" style={{ animationDelay: `${i * 80}ms` }}>
+            <div className="flex items-center justify-between">
+              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-brand-soft text-brand">
+                <Icon className="w-[22px] h-[22px]" {...ICON} />
+              </span>
+              <span className="font-mono text-[13px] text-faint tabular">0{i + 1}</span>
+            </div>
+            <h3 className="mt-5 text-[17px] font-semibold">{title}</h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-gray-600">{text}</p>
+            {i < STEPS.length - 1 && (
+              <span className="absolute -right-[26px] top-1/2 z-10 hidden h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-line-2 bg-white text-brand shadow-card md:flex" aria-hidden="true">
+                <FiArrowRight className="h-3.5 w-3.5" />
+              </span>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
+  </div>
+)
 
 export default Upload

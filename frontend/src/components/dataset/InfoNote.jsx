@@ -13,8 +13,8 @@ export const InfoButton = ({ open, setOpen, noteId }) => (
     onFocus={(e) => e.currentTarget.matches(':focus-visible') && setOpen(true)}
     onBlur={() => setOpen(false)}
     onKeyDown={(e) => e.key === 'Escape' && setOpen(false)}
-    className={`p-1.5 rounded-md hover:text-gray-700 hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 ${
-      open ? 'text-gray-700' : 'text-gray-400'
+    className={`p-1.5 rounded-lg transition-colors hover:text-brand hover:bg-brand-soft focus:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+      open ? 'text-brand bg-brand-soft' : 'text-gray-400'
     }`}
   >
     <FiInfo className="w-4 h-4" aria-hidden="true" />
@@ -22,7 +22,7 @@ export const InfoButton = ({ open, setOpen, noteId }) => (
 )
 
 export const InfoText = ({ open, noteId, text }) => (
-  <p id={noteId} className={open ? 'mt-1 mb-2 text-[11px] leading-snug text-gray-600 bg-gray-50 rounded-md px-2 py-1.5' : 'sr-only'}>
+  <p id={noteId} className={open ? 'mt-1 mb-2 rounded-lg bg-brand-soft px-3 py-2 text-[11.5px] leading-snug text-brand-ink' : 'sr-only'}>
     {text || 'No description available.'}
   </p>
 )
