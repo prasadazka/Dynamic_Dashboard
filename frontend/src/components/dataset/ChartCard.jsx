@@ -16,16 +16,17 @@ import {
 } from 'recharts'
 import { FiGrid, FiBarChart2 } from 'react-icons/fi'
 import { chartGrain, formatCell, formatTableValue, formatValue, isPlainIntegerColumn, prettyName } from '../../utils/format'
+import UiTooltip from '../ui/Tooltip'
 import { InfoButton, InfoText, useInfoNote } from './InfoNote'
 
 // Validated categorical palette (dataviz reference instance), assigned in fixed order. Never cycled:
 // a 9th series is not drawn (see MAX_SERIES), and "Other" is always neutral grey.
-export const SERIES_COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647']
-export const OTHER_COLOR = '#9ca3af'
+export const SERIES_COLORS = ['#6a4fe0', '#f08a68', '#12a594', '#e5a50a', '#d6579b', '#3b82c4', '#7aa63a', '#c94f4f']
+export const OTHER_COLOR = '#a39cc4'
 const OTHER = 'Other'
 const MAX_SERIES = SERIES_COLORS.length
-const GRID = '#eef0f3'
-const AXIS = '#6b7280'
+const GRID = '#ebe8f5'
+const AXIS = '#766f98'
 const SURFACE = '#ffffff'
 
 const truncate = (s, n = 14) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n - 1)}…` : s)
@@ -64,14 +65,16 @@ export function DataTable({ columns, rows, format = null, formats = null, curren
   if (!rows?.length) return <p className="text-sm text-gray-500 py-6 text-center">No rows.</p>
   const values = (c, j) => rows.map((row) => (Array.isArray(row) ? row[j] : row?.[c]))
   const plain = columns.map((c, j) => !measures.includes(c) && isPlainIntegerColumn(c, values(c, j)))
+  // Measures line up on the right, header and cells alike; labels and id-like numbers stay on the left.
+  const numeric = columns.map((c, j) => !plain[j] && values(c, j).some((v) => typeof v === 'number'))
   const wrap = nowrap ? ' whitespace-nowrap' : ''
   return (
     <div className="overflow-auto max-h-72">
       <table className="w-full text-xs">
-        <thead className="sticky top-0 bg-gray-50">
+        <thead className="sticky top-0 bg-canvas">
           <tr>
             {columns.map((c, j) => (
-              <th key={`${j}-${c}`} scope="col" className={`text-left font-semibold text-gray-600 px-2 py-1.5 border-b border-gray-200${wrap}`}>
+              <th key={`${j}-${c}`} scope="col" className={`${numeric[j] ? 'text-right' : 'text-left'} text-[11px] font-semibold uppercase tracking-wide text-gray-500 px-3 py-2 border-b border-line-2${wrap}`}>
                 {verbatim.includes(c) ? String(c) : prettyName(c)}
               </th>
             ))}
@@ -79,13 +82,13 @@ export function DataTable({ columns, rows, format = null, formats = null, curren
         </thead>
         <tbody>
           {rows.map((row, i) => (
-            <tr key={i} className="border-b border-gray-100 last:border-0">
+            <tr key={i} className="border-b border-line last:border-0 hover:bg-canvas/70">
               {columns.map((c, j) => {
                 const v = Array.isArray(row) ? row[j] : row?.[c]
                 const fmt = formats?.[c] || format
                 const isMeasure = typeof v === 'number' && fmt && measures.includes(c)
                 return (
-                  <td key={`${j}-${c}`} className={`px-2 py-1.5 text-gray-800${wrap} ${typeof v === 'number' ? 'text-right tabular-nums' : ''}`}>
+                  <td key={`${j}-${c}`} className={`px-3 py-2 text-gray-800${wrap} ${numeric[j] ? 'text-right tabular-nums' : typeof v === 'number' ? 'tabular-nums' : ''}`}>
                     {isMeasure
                       ? formatTableValue(v, { format: fmt, currency })
                       : typeof v === 'number'
@@ -118,6 +121,29 @@ export function ChartTable({ chart, currency = null }) {
       verbatim={pivoted ? series : []}
       grains={chart.x ? { [chart.x]: chartGrain(chart) } : {}}
     />
+  )
+}
+
+// Hover card for every chart: white panel, hairline border, a colour dot per series, values right-aligned.
+export function ChartTooltip({ active, payload, label, showLabel = true, formatName, formatLabel, formatVal }) {
+  if (!active || !payload?.length) return null
+  return (
+    <div className="min-w-[150px] max-w-[260px] rounded-xl border border-line-2 bg-white px-3.5 py-3 shadow-float">
+      {showLabel && label !== undefined && label !== null && label !== '' && (
+        <p className="mb-2 border-b border-line pb-2 text-[11px] font-semibold uppercase tracking-wide text-gray-500">{formatLabel(label)}</p>
+      )}
+      <ul className="space-y-1.5">
+        {payload.map((p, i) => (
+          <li key={`${i}-${p.name}`} className="flex items-center justify-between gap-4 text-[13px]">
+            <span className="flex min-w-0 items-center gap-2 text-gray-600">
+              <span className="h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: p.color || p.payload?.fill || p.fill || '#6a4fe0' }} aria-hidden="true" />
+              <span className="truncate">{formatName(p.name)}</span>
+            </span>
+            <span className="font-semibold tabular-nums text-text">{formatVal(p.value)}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   )
 }
 
@@ -159,7 +185,7 @@ export function ChartBody({ chart, accent, height = 260, currency = null }) {
               <Cell key={`${i}-${r[x]}`} fill={colors[i]} />
             ))}
           </Pie>
-          <Tooltip formatter={(v, name) => [value(v), formatX(name)]} contentStyle={{ fontSize: 12, borderRadius: 8 }} />
+          <Tooltip content={<ChartTooltip showLabel={false} formatName={(n) => formatX(n)} formatLabel={String} formatVal={value} />} />
           <Legend formatter={(name) => <span className="text-xs text-gray-700">{truncate(String(formatX(name)), 22)}</span>} />
         </PieChart>
       </ResponsiveContainer>
@@ -170,10 +196,8 @@ export function ChartBody({ chart, accent, height = 260, currency = null }) {
   const integers = rows.every((r) => series.every((s) => r[s] === null || r[s] === undefined || Number.isInteger(r[s])))
   const tooltip = (
     <Tooltip
-      formatter={(v, name) => [value(v), label(name)]}
-      labelFormatter={(l) => formatX(l)}
-      contentStyle={{ fontSize: 12, borderRadius: 8, borderColor: '#e5e7eb' }}
-      cursor={{ fill: '#f3f4f6', stroke: '#d1d5db' }}
+      content={<ChartTooltip formatName={label} formatLabel={(l) => formatX(l)} formatVal={value} />}
+      cursor={{ fill: '#f3f1fa', stroke: '#d3cde8' }}
     />
   )
   const legend = series.length > 1 ? <Legend formatter={(name) => <span className="text-xs text-gray-700">{label(name)}</span>} /> : null
@@ -183,7 +207,7 @@ export function ChartBody({ chart, accent, height = 260, currency = null }) {
       tickFormatter={(v) => truncate(String(formatX(v)))}
       tick={{ fontSize: 11, fill: AXIS }}
       tickLine={false}
-      axisLine={{ stroke: '#e5e7eb' }}
+      axisLine={{ stroke: '#e2def0' }}
       interval="preserveStartEnd"
       minTickGap={12}
     />
@@ -261,30 +285,31 @@ const ChartCard = ({ chart, accent, currency = null, filterNote = null }) => {
   const canToggle = chart.type !== 'table' && chart.rows?.length > 0 && !chart.error
 
   return (
-    <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 flex flex-col">
+    <div className="flex flex-col rounded-2xl border border-line bg-white p-5 shadow-card transition-shadow hover:shadow-float">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="text-sm font-semibold text-gray-900 truncate">{chart.title}</h3>
+          <h3 className="line-clamp-2 text-[15px] font-semibold leading-snug tracking-tight text-text" title={chart.title}>{chart.title}</h3>
           {filterNote && <p className="text-[11px] text-gray-400">{filterNote}</p>}
         </div>
         <div className="flex items-center gap-1 flex-shrink-0">
           {canToggle && (
+            <UiTooltip label={showTable ? 'Show chart' : 'Show table'} side="top">
             <button
               type="button"
               onClick={() => setShowTable((v) => !v)}
-              className="p-1.5 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+              className={`p-1.5 rounded-lg transition-colors hover:text-brand hover:bg-brand-soft focus:outline-none focus-visible:ring-2 focus-visible:ring-brand ${showTable ? 'text-brand bg-brand-soft' : 'text-gray-400'}`}
               aria-label="Show as table"
               aria-pressed={showTable}
-              title={showTable ? 'Show chart' : 'Show table'}
             >
               {showTable ? <FiBarChart2 className="w-4 h-4" aria-hidden="true" /> : <FiGrid className="w-4 h-4" aria-hidden="true" />}
             </button>
+            </UiTooltip>
           )}
           <InfoButton {...info} />
         </div>
       </div>
       <InfoText {...info} text={chart.description} />
-      <div className="mt-2">
+      <div className="mt-3 border-t border-line pt-3">
         {chart.error ? (
           <p className="text-sm text-gray-500 py-10 text-center">{chart.error}</p>
         ) : showTable ? (

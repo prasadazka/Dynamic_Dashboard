@@ -168,3 +168,14 @@ export const gradientCss = (theme) => theme.accentFrom;
 
 // Explicit helper for code that wants to be clear about using a solid color.
 export const solidCss = (theme) => theme.accentFrom;
+
+// One brand across every sector: the sector keeps its icon and label, but buttons, chat and
+// charts all use the Savant violet so the product reads as a single design.
+Object.values(DOMAIN_THEMES).forEach((theme) => {
+  theme.accentFrom = '#6a4fe0'
+  theme.accentTo = '#5439c4'
+  theme.ringTint = 'ring-primary-100'
+  theme.pillTint = 'bg-primary-50'
+  theme.pillText = 'text-primary-700'
+  theme.chartGridStroke = '#e9e6f4'
+})

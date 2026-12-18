@@ -1,21 +1,15 @@
 import { Suspense } from 'react'
-import { Routes, Route, Link, useParams } from 'react-router-dom'
+import { Routes, Route, Link, useLocation, useParams } from 'react-router-dom'
+import { DatasetPageSkeleton } from './components/ui/Skeletons'
 import Upload from './pages/Upload'
 import Layout from './components/layout/Layout'
 import { AnalyticsPage, DatasetPage } from './pages/lazyPages'
 
-// Shown while a page's code loads (usually a moment; the page then shows its own skeleton).
-const PageLoading = () => (
-  <div className="space-y-4 animate-pulse" role="status">
-    <span className="sr-only">Loading…</span>
-    <div className="h-28 bg-gray-200 rounded-2xl" />
-    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      {[0, 1, 2, 3].map((i) => (
-        <div key={i} className="h-24 bg-gray-200 rounded-2xl" />
-      ))}
-    </div>
-  </div>
-)
+// Shown while a page's code loads (usually a moment; the page then shows its own skeleton, drawn the same way).
+const PageLoading = () => {
+  const { pathname } = useLocation()
+  return <DatasetPageSkeleton view={pathname.endsWith('/analytics') ? 'analytics' : 'dashboard'} />
+}
 
 const NotFound = () => (
   <div className="max-w-md mx-auto text-center py-20">

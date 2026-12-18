@@ -4,7 +4,7 @@ import { formatChange, formatDate, formatPoints, formatValue } from '../../utils
 
 export const UP_COLOR = '#16a34a' // green-600
 export const DOWN_COLOR = '#dc2626' // red-600
-export const MUTED_COLOR = '#cbd5e1' // slate-300
+export const MUTED_COLOR = '#d3cde8' // soft lilac
 
 const MINUS = '−'
 const typographicMinus = (s) => (typeof s === 'string' ? s.replace(/^-/, MINUS) : s)
@@ -59,13 +59,13 @@ export function periodRange(from, to, grain) {
 
 // Section of the page: a heading (h2) with an optional badge on the right.
 export const Section = ({ id, title, subtitle, extra, children }) => (
-  <section aria-labelledby={`${id}-title`} id={id} className="scroll-mt-4 space-y-3">
-    <div className="flex flex-wrap items-end justify-between gap-2">
+  <section aria-labelledby={`${id}-title`} id={id} className="scroll-mt-32 space-y-5">
+    <div className="flex flex-wrap items-end justify-between gap-3">
       <div className="min-w-0">
-        <h2 id={`${id}-title`} tabIndex={-1} className="text-lg md:text-xl font-bold text-gray-900 focus:outline-none">
+        <h2 id={`${id}-title`} tabIndex={-1} className="text-xl font-bold tracking-tight text-text focus:outline-none md:text-2xl">
           {title}
         </h2>
-        {subtitle && <p className="text-sm text-gray-500">{subtitle}</p>}
+        {subtitle && <p className="mt-1 text-sm text-gray-500">{subtitle}</p>}
       </div>
       {extra}
     </div>
@@ -74,12 +74,12 @@ export const Section = ({ id, title, subtitle, extra, children }) => (
 )
 
 export const Card = ({ className = '', children, ...rest }) => (
-  <div className={`bg-white rounded-2xl shadow-sm border border-gray-100 p-4 ${className}`} {...rest}>
+  <div className={`rounded-2xl border border-line bg-white p-5 shadow-card ${className}`} {...rest}>
     {children}
   </div>
 )
 
 // A short grey note in place of an empty section or block.
 export const EmptyNote = ({ children }) => (
-  <p className="text-sm text-gray-500 bg-white border border-dashed border-gray-200 rounded-xl px-4 py-3">{children}</p>
+  <p className="rounded-2xl border border-dashed border-line-2 bg-white/70 px-5 py-8 text-center text-sm text-gray-500">{children}</p>
 )
